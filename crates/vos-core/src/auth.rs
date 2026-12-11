@@ -3,6 +3,8 @@
 use async_trait::async_trait;
 use crate::{models::*, Result};
 
+pub use crate::models::{Scope, TokenClaims};
+
 /// Token hasher trait (Argon2id).
 #[async_trait]
 pub trait TokenHasher: Send + Sync {

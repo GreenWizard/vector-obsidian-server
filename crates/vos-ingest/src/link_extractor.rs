@@ -1,7 +1,6 @@
 //! Wikilink extractor for Markdown.
 
 use vos_core::{ExtractedLink, LinkExtractor, Result, Error};
-use pulldown_cmark::{Event, Parser, Options};
 use regex::Regex;
 
 /// Wikilink extractor using regex on raw markdown.

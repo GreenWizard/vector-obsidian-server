@@ -7,8 +7,8 @@ pub mod pipeline;
 pub mod watcher;
 
 // Re-export key types
-pub use chunker::{Chunker, ChunkerConfig, ChunkSegment, DefaultChunker};
+pub use chunker::{Chunker, ChunkerConfig, DefaultChunker};
 pub use embedder::{OrtEmbedder};
-pub use link_extractor::{WikilinkExtractor, LinkExtractor};
+pub use link_extractor::{WikilinkExtractor};
 pub use pipeline::{IngestionPipeline, PipelineConfig};
 pub use watcher::{FileWatcher, create_project_watcher};

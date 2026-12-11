@@ -31,7 +31,7 @@ pub async fn auth_middleware<S>(
     State(state): State<Arc<S>>,
     mut request: Request,
     next: Next,
-) -> Result<Response, StatusCode>
+) -> std::result::Result<Response, StatusCode>
 where
     S: TokenService + Send + Sync + 'static,
 {
@@ -85,7 +85,7 @@ pub fn require_scope(scope: RequiredScope) -> impl Fn(Request, Next) -> std::pin
 pub async fn extract_project_id(
     mut request: Request,
     next: Next,
-) -> Result<Response, StatusCode> {
+) -> std::result::Result<Response, StatusCode> {
     // Try to extract project_id from path parameters
     if let Some(project_id) = request.uri().path().split('/').nth(2) {
         if !project_id.is_empty() && project_id != "projects" && project_id != "tokens" && project_id != "search" && project_id != "health" && project_id != "status" {

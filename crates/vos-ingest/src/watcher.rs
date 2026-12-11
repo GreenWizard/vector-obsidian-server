@@ -88,7 +88,7 @@ impl FileWatcher {
                     match event_result {
                         Some(Ok(event)) => {
                             if self.should_process(&event) {
-                                self.handle_event(event);
+                                self.handle_event(event.clone());
                             }
                         }
                         Some(Err(e)) => {
@@ -136,13 +136,16 @@ pub async fn create_project_watcher(
         let project_id = project_id.clone();
         let pipeline = pipeline.clone();
         let vault_path = vault_path.clone();
+        // Clone event data to avoid lifetime issues
+        let paths: Vec<_> = event.paths.clone();
+        let kind = event.kind.clone();
         
         async move {
-            for path in &event.paths {
+            for path in &paths {
                 if let Ok(relative) = path.strip_prefix(&vault_path) {
                     let relative_str = relative.to_string_lossy().to_string();
                     
-                    match event.kind {
+                    match &kind {
                         EventKind::Create(_) | EventKind::Modify(_) => {
                             debug!("File changed: {}", relative_str);
                             if let Err(e) = pipeline.ingest_file(&project_id, &vault_path, &relative_str).await {

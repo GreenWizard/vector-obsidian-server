@@ -5,9 +5,9 @@ use vos_core::{Config, Result};
 use vos_core::services::*;
 use vos_core::repositories::*;
 use crate::repositories::*;
+use std::path::PathBuf;
 use crate::services::*;
 use sqlx::SqlitePool;
-use std::path::PathBuf;
 use vos_ingest::{IngestionPipeline, Chunker, OrtEmbedder, WikilinkExtractor};
 
 /// Application state shared across all handlers.
@@ -42,7 +42,7 @@ impl AppState {
         let pool = SqlitePool::connect(&format!("sqlite://{}", config.database.path.display())).await?;
 
         // Run migrations
-        sqlx::migrate!("./migrations").run(&pool).await?;
+        sqlx::migrate!("../../migrations").run(&pool).await?;
 
         // Initialize services
         let project_service = ProjectServiceImpl::new(pool.clone());
@@ -55,7 +55,7 @@ impl AppState {
 
         // Ingestion pipeline (initialized later when embedder is ready)
         let ingestion_service = IngestionServiceImpl::new(
-            crate::pipeline::IngestionPipeline::new(
+            vos_ingest::pipeline::IngestionPipeline::new(
                 pool.clone(),
                 Chunker::default(),
                 OrtEmbedder::new(
@@ -88,7 +88,7 @@ impl AppState {
 
     /// Initialize ingestion pipeline (called after embedder is ready).
     pub fn init_pipeline(&mut self) -> Result<()> {
-        let pipeline = Arc::new(crate::pipeline::IngestionPipeline::new(
+        let pipeline = Arc::new(vos_ingest::pipeline::IngestionPipeline::new(
             self.pool.clone(),
             Chunker::new(vos_ingest::ChunkerConfig {
                 target_tokens: self.config.ingest.chunk_target_tokens,

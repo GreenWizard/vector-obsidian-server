@@ -1,6 +1,7 @@
 //! Service implementations.
 
 use crate::repositories::*;
+use std::path::PathBuf;
 use crate::state::AppState;
 use vos_core::models::*;
 use vos_core::services::*;
@@ -10,8 +11,8 @@ use sqlx::SqlitePool;
 use async_trait::async_trait;
 use ulid::Ulid;
 use chrono::Utc;
-use argon2::{Config, ThreadMode, Variant, Version};
-use rand::Rng;
+use argon2::{Algorithm, Version, Params, PasswordHasher, PasswordVerifier};
+use rand::{Rng, RngCore};
 use base64::{Engine as _, engine::general_purpose};
 
 /// Project service implementation.
@@ -163,26 +164,22 @@ impl Argon2idHasher {
 #[async_trait]
 impl TokenHasher for Argon2idHasher {
     fn hash(&self, plaintext: &str) -> Result<String> {
-        let config = Config {
-            variant: Variant::Argon2id,
-            version: Version::Version13,
-            mem_cost: 65536,
-            time_cost: 3,
-            lanes: 4,
-            thread_mode: ThreadMode::Parallel,
-            secret: &[],
-            ad: &[],
-            hash_length: 32,
-        };
-
-        let salt: [u8; 16] = rand::thread_rng().gen();
-        let hash = argon2::hash_encoded(plaintext.as_bytes(), &salt, &config)
-            .map_err(|e| Error::Internal(format!("Argon2 hash failed: {e}")))?;
+        let params = Params::new(65536, 3, 4, Some(32)).unwrap();
+        let hasher = argon2::Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+        let salt: [u8; 16] = rand::thread_rng().next_u64().to_le_bytes();
+        let salt_string = argon2::password_hash::SaltString::encode_b64(&salt).unwrap();
+        
+        let hash = hasher.hash_password(plaintext.as_bytes(), &salt_string)
+            .map_err(|e| Error::Internal(format!("Argon2 hash failed: {e}")))?
+            .to_string();
         Ok(hash)
     }
 
     fn verify(&self, plaintext: &str, hash: &str) -> Result<bool> {
-        Ok(argon2::verify_encoded(hash, plaintext.as_bytes()).unwrap_or(false))
+        let params = Params::new(65536, 3, 4, Some(32)).unwrap();
+        let hasher = argon2::Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+        let parsed_hash = argon2::password_hash::PasswordHash::new(hash).unwrap();
+        Ok(hasher.verify_password(plaintext.as_bytes(), &parsed_hash).is_ok())
     }
 }
 
@@ -197,10 +194,9 @@ impl TokenGeneratorImpl {
 
 impl TokenGenerator for TokenGeneratorImpl {
     fn generate(&self, prefix: &str) -> (String, String) {
-        let random_part: String = rand::thread_rng()
-            .sample_iter(&rand::distributions::Alphanumeric)
-            .take(32)
-            .map(char::from)
+        let mut rng = rand::thread_rng();
+        let random_part: String = (0..32)
+            .map(|_| rng.sample(rand::distributions::Alphanumeric) as char)
             .collect();
         let plaintext = format!("{}_{}", prefix, random_part);
         
@@ -214,11 +210,11 @@ impl TokenGenerator for TokenGeneratorImpl {
 
 /// Ingestion service implementation.
 pub struct IngestionServiceImpl {
-    pipeline: crate::pipeline::IngestionPipeline,
+    pipeline: vos_ingest::pipeline::IngestionPipeline,
 }
 
 impl IngestionServiceImpl {
-    pub fn new(pipeline: crate::pipeline::IngestionPipeline) -> Self {
+    pub fn new(pipeline: vos_ingest::pipeline::IngestionPipeline) -> Self {
         Self { pipeline }
     }
 }

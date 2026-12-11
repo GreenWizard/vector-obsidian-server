@@ -1,7 +1,10 @@
 //! Ingestion pipeline: chunking, embedding, linking, and persistence.
 
-use crate::{Chunker, LinkExtractor, OrtEmbedder, WikilinkExtractor};
-use vos_core::{Result, Error};
+use crate::{OrtEmbedder, WikilinkExtractor};
+use vos_core::{Chunker, LinkExtractor, Result, Error};
+use bytes::Bytes;
+use bytemuck;
+use sqlx::Row;
 use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -91,13 +94,19 @@ impl IngestionPipeline {
         let links = self.link_extractor.extract_links(&markdown_body, relative_path);
 
         // Generate embeddings for all chunks
-        let texts: Vec<&str> = segments.iter().map(|s| s.text.as_str()).collect();
-        let embeddings = self.embedder.embed_batch(&texts).await?;
+        let texts: Vec<String> = segments.iter().map(|s| s.text.clone()).collect();
+        let embedder = self.embedder.clone();
+        // Clone segments for later use in the loop
+        let segments_for_loop = segments.clone();
+        let embeddings = tokio::task::spawn_blocking(move || {
+            let text_refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
+            embedder.embed_batch(&text_refs)
+        }).await.map_err(|e| Error::Ingestion(format!("Embedding task failed: {e}")))??;
 
         // Insert chunks and links in transaction
         let mut tx = self.pool.begin().await?;
 
-        for (idx, (segment, embedding)) in segments.into_iter().zip(embeddings.into_iter()).enumerate() {
+        for (idx, (segment, embedding)) in segments_for_loop.into_iter().zip(embeddings.into_iter()).enumerate() {
             let chunk_id = Ulid::generate().to_string();
             let now = Utc::now();
 
@@ -115,7 +124,7 @@ impl IngestionPipeline {
             .bind(&segment.heading_path)
             .bind(&frontmatter)
             .bind(&segment_tags(&frontmatter))
-            .bind(&embedding)
+            .bind(&serde_json::to_vec(&embedding).unwrap())
             .bind(now)
             .bind(now)
             .execute(tx.as_mut())
@@ -188,16 +197,20 @@ impl IngestionPipeline {
 
     async fn ingest_dir(&self, project_id: &str, vault_root: &Path, dir: &Path) -> Result<usize> {
         let mut total = 0;
-        let mut entries = fs::read_dir(dir).await?;
-
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            if path.extension().map(|e| e == "md").unwrap_or(false) {
-                if let Ok(relative) = path.strip_prefix(vault_root) {
-                    total += self.ingest_file(project_id, vault_root, &relative.to_string_lossy()).await?;
+        let mut stack = vec![dir.to_path_buf()];
+        
+        while let Some(current_dir) = stack.pop() {
+            let mut entries = fs::read_dir(&current_dir).await?;
+            
+            while let Some(entry) = entries.next_entry().await? {
+                let path = entry.path();
+                if path.extension().map(|e| e == "md").unwrap_or(false) {
+                    if let Ok(relative) = path.strip_prefix(vault_root) {
+                        total += self.ingest_file(project_id, vault_root, &relative.to_string_lossy()).await?;
+                    }
+                } else if path.is_dir() {
+                    stack.push(path);
                 }
-            } else if path.is_dir() {
-                total += self.ingest_dir(project_id, vault_root, &path).await?;
             }
         }
 
@@ -207,15 +220,18 @@ impl IngestionPipeline {
     /// Resolve unresolved wikilinks.
     pub async fn resolve_links(&self, project_id: &str) -> Result<usize> {
         let links = sqlx::query(
-            "SELECT id, target_path FROM chunk_links WHERE project_id = (SELECT project_id FROM chunks WHERE id = chunk_links.source_chunk_id) AND resolved_chunk_id IS NULL"
+            r#"SELECT cl.id, cl.target_path FROM chunk_links cl
+               JOIN chunks c ON cl.source_chunk_id = c.id
+               WHERE c.project_id = ? AND cl.resolved_chunk_id IS NULL"#
         )
+        .bind(project_id)
         .fetch_all(self.pool.as_ref())
         .await?;
 
         let mut resolved = 0;
         for link in links {
-            let link_id: String = link.get("id")?;
-            let target_path: String = link.get("target_path")?;
+            let link_id: String = link.try_get(0)?;
+            let target_path: String = link.try_get(1)?;
 
             // Try to find target chunk
             let target = sqlx::query(
@@ -227,7 +243,7 @@ impl IngestionPipeline {
             .await?;
 
             if let Some(row) = target {
-                let target_chunk_id: String = row.get("id")?;
+                let target_chunk_id: String = row.try_get(0)?;
                 sqlx::query("UPDATE chunk_links SET resolved_chunk_id = ? WHERE id = ?")
                     .bind(&target_chunk_id)
                     .bind(&link_id)
@@ -250,7 +266,7 @@ fn compute_hash(content: &str) -> String {
 }
 
 /// Parse frontmatter from Markdown content.
-fn parse_frontmatter(content: &str) -> (Option<String>, String) {
+pub fn parse_frontmatter(content: &str) -> (Option<String>, String) {
     if content.starts_with("---") {
         if let Some(end) = content[3..].find("---") {
             let frontmatter_str = &content[3..3 + end];

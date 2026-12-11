@@ -782,7 +782,7 @@ impl SpecRepository for SqlxSpecRepository {
         let existing = tokio::fs::read_to_string(&file_path).await?;
 
         // Parse existing frontmatter
-        let (existing_fm, existing_body) = crate::pipeline::parse_frontmatter(&existing);
+        let (existing_fm, existing_body) = vos_ingest::pipeline::parse_frontmatter(&existing);
         
         let new_content = request.content.clone().unwrap_or(existing_body);
         let new_fm = request.frontmatter.clone().or(existing_fm);
@@ -828,7 +828,7 @@ impl SpecRepository for SqlxSpecRepository {
             Err(_) => return Ok(None),
         };
 
-        let (frontmatter, body) = crate::pipeline::parse_frontmatter(&content);
+        let (frontmatter, body) = vos_ingest::pipeline::parse_frontmatter(&content);
         let meta = tokio::fs::metadata(&file_path).await?;
 
         Ok(Some(vos_core::models::SpecResponse {
