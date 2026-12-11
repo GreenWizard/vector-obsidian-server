@@ -31,9 +31,9 @@ tracker, split into projects. Notes are in English and Russian; search works acr
 
 Projects
 - Every note, task and attachment belongs to a project. project_id accepts the project id or its name.
-- These tools cannot create or list projects (that needs the server's admin CLI). Get project names from
-  the user, or reuse the project_id values in vos_search results. HTTP 404 for a project = it does not
-  exist: ask the user instead of guessing names.
+- vos_project_list shows the projects you can use (names, descriptions). Pick the fitting one; if none
+  fits, create one with vos_project_create only when the user wants a new project, and give it a clear
+  name and description. Projects cannot be deleted through these tools.
 
 Reading
 - Start with vos_search (natural language, any language). Results are chunks with source_path,
@@ -104,6 +104,23 @@ def vos_search(query: str, project_ids: list[str] | None = None, limit: int = 10
     project_ids: project ids or names to search in (default: every project the token can see).
     """
     return call("POST", "/search", json={"query": query, "project_ids": project_ids, "limit": limit})
+
+
+@mcp.tool()
+def vos_project_list() -> dict:
+    """The projects this token can use: id, name, description, vault_path, created_at."""
+    return {"projects": call("GET", "/projects")}
+
+
+@mcp.tool()
+def vos_project_create(name: str, description: str | None = None) -> dict:
+    """Create a project (its folder is <vault>/<name> on the server).
+
+    name: up to 64 letters (any script), digits, '-', '_' or '.', no spaces, not starting with '-' or '.'.
+
+    Only when the user wants a new project; check vos_project_list first.
+    """
+    return call("POST", "/projects", json={"name": name, "description": description})
 
 
 @mcp.tool()

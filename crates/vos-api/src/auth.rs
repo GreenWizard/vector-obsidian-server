@@ -35,6 +35,11 @@ impl Caller {
         }
     }
 
+    /// Not restricted to a list of projects.
+    pub fn is_global(&self) -> bool {
+        self.0.project_ids.is_none()
+    }
+
     pub fn can_access(&self, project_id: &str) -> bool {
         match &self.0.project_ids {
             None => true,

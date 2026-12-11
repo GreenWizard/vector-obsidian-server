@@ -95,15 +95,22 @@ pub async fn create_project(
     Extension(caller): Extension<Caller>,
     Json(request): Json<CreateProjectRequest>,
 ) -> ApiResult<(StatusCode, Json<Project>)> {
-    caller.require(Scope::Admin)?;
+    // A token restricted to some projects could not use a new one, so creating needs a global token.
+    caller.require(Scope::Write)?;
+    if !caller.is_global() {
+        return Err(Error::Forbidden("a token restricted to projects cannot create projects".into()).into());
+    }
     let project = state.projects.create(request).await?;
     state.activate_project(&project);
     Ok((StatusCode::CREATED, Json(project)))
 }
 
+/// The projects the caller can access.
 pub async fn list_projects(State(state): AppStateRef, Extension(caller): Extension<Caller>) -> ApiResult<Json<Vec<Project>>> {
-    caller.require(Scope::Admin)?;
-    Ok(Json(state.projects.list().await?))
+    caller.require(Scope::Read)?;
+    let mut projects = state.projects.list().await?;
+    projects.retain(|p| caller.can_access(&p.id));
+    Ok(Json(projects))
 }
 
 pub async fn get_project(

@@ -80,8 +80,8 @@ accepted, the project's **name** works too. Errors are `{"error": …, "message"
 |---|---|---|---|
 | GET | `/health` | none | liveness |
 | GET | `/status` | any | counts, queue depth, uptime, DB size |
-| POST | `/projects` | admin | `{name, description?, vault_path?}`; starts watching and indexing |
-| GET | `/projects` | admin | |
+| POST | `/projects` | write | `{name, description?, vault_path?}`; starts watching and indexing; not with a project-restricted token |
+| GET | `/projects` | read | the projects the token can access |
 | GET | `/projects/{id}` | read | |
 | DELETE | `/projects/{id}` | admin | removes index, links, tasks; vault files stay |
 | POST | `/projects/{id}/ingest` | write | queue a full re-index (unchanged files skipped) → 202 |
@@ -170,7 +170,8 @@ Back up with Hetzner snapshots.
 
 `mcp/vos_mcp.py` (SPEC §9) exposes the API as MCP tools: `vos_search`, `vos_ingest`, `vos_spec_get`,
 `vos_spec_create`, `vos_spec_update`, `vos_spec_delete`, `vos_task_create`, `vos_task_poll`,
-`vos_task_update`, `vos_attachment_upload`, `vos_attachment_download`, `vos_attachment_delete`.
+`vos_task_update`, `vos_attachment_upload`, `vos_attachment_download`, `vos_attachment_delete`,
+`vos_project_list`, `vos_project_create` (deleting a project stays admin-only: it deletes its tasks).
 It is a single-file `uv` script (dependencies resolved on first run). Register it with Claude Code:
 
 ```bash

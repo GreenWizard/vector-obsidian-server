@@ -113,7 +113,7 @@ async fn auth_is_enforced() {
 
     // read token: no admin endpoints, no writes
     let read = h.token(&[Scope::Read], None).await;
-    assert_eq!(h.send("GET", "/projects", Some(&read), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(h.send("POST", "/projects", Some(&read), Some(json!({"name": "nope"}))).await.0, StatusCode::FORBIDDEN);
     assert_eq!(h.send("GET", "/tokens", Some(&read), None).await.0, StatusCode::FORBIDDEN);
     let p = h.project("alpha").await;
     let (status, _) = h
@@ -142,6 +142,37 @@ async fn expired_tokens_are_rejected() {
         .await
         .unwrap();
     assert_eq!(h.send("GET", "/status", Some(&token), None).await.0, StatusCode::UNAUTHORIZED);
+}
+
+/// Any token lists the projects it can access; global write tokens create; only admins delete.
+#[tokio::test]
+async fn project_permissions() {
+    let h = Harness::new(false).await;
+    let alpha = h.project("alpha").await;
+    let aid = alpha["id"].as_str().unwrap().to_string();
+    let names = |list: &Value| list.as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+    let writer = h.token(&[Scope::Write], None).await;
+    let (status, created) = h.send("POST", "/projects", Some(&writer), Some(json!({"name": "beta", "description": "by an agent"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert!(h.vault.join("beta").is_dir());
+    let (status, body) = h.send("POST", "/projects", Some(&writer), Some(json!({"name": "x", "vault_path": "/etc"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "folder still confined to the vault: {body}");
+
+    let read = h.token(&[Scope::Read], None).await;
+    let (status, list) = h.send("GET", "/projects", Some(&read), None).await;
+    assert_eq!((status, names(&list)), (StatusCode::OK, vec!["alpha".to_string(), "beta".to_string()]));
+
+    let only_alpha = h.token(&[Scope::Write], Some(vec![aid])).await;
+    let (_, list) = h.send("GET", "/projects", Some(&only_alpha), None).await;
+    assert_eq!(names(&list), vec!["alpha"], "a restricted token sees only its projects");
+    let (status, body) = h.send("POST", "/projects", Some(&only_alpha), Some(json!({"name": "gamma"}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    for token in [&read, &writer, &only_alpha] {
+        assert_eq!(h.send("DELETE", "/projects/beta", Some(token), None).await.0, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(h.send("DELETE", "/projects/beta", Some(&h.admin), None).await.0, StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]

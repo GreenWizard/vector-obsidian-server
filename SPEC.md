@@ -193,8 +193,8 @@ CREATE INDEX idx_tasks_updated ON tasks(updated_at);
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | **Projects** |
-| POST   | `/projects`       | Admin      | Create project |
-| GET    | `/projects`       | Admin      | List projects |
+| POST   | `/projects`       | Write (global token) | Create project |
+| GET    | `/projects`       | Token (read) | List the projects the token can access |
 | GET    | `/projects/{id}`  | Any token  | Project info |
 | DELETE | `/projects/{id}`  | Admin      | Delete project (cascades chunks, tasks, links) |
 | **Tokens** (create via CLI only) |
@@ -419,6 +419,9 @@ Where the implementation differs from or refines the text above:
   - Only the Argon2id check is cached; the token row is read on every request, so revocation and
     expiry (also through the CLI) apply immediately.
 - **Scopes**: only `read`, `write`, `admin` (hierarchical). `write` covers search, tasks and files.
+- **Project permissions** (widened so agents can manage projects through the MCP server): any token
+  lists the projects it can access; a `write` token without `project_ids` creates projects (folder
+  still confined to `vault.root`); deleting stays admin-only because it deletes the project's tasks.
 - **Projects**
   - Folders must lie inside `vault.root`.
   - Wherever a `project_id` is accepted, the project name works too.
