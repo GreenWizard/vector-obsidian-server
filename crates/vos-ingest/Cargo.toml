@@ -1,0 +1,28 @@
+[package]
+name = "vos-ingest"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+authors = { workspace = true }
+rust-version = { workspace = true }
+
+[dependencies]
+vos-core = { path = "../vos-core" }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+ulid = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+notify = { workspace = true }
+pulldown-cmark = { workspace = true }
+pulldown-cmark-to-cmark = { workspace = true }
+regex = { workspace = true }
+ort = { workspace = true }
+ndarray = { workspace = true }
+tokenizers = { workspace = true }
+tracing = { workspace = true }

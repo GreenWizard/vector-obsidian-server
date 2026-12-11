@@ -1,0 +1,32 @@
+[package]
+name = "vos-api"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+authors = { workspace = true }
+rust-version = { workspace = true }
+
+[dependencies]
+vos-core = { path = "../vos-core" }
+vos-ingest = { path = "../vos-ingest" }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+ulid = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+axum-extra = { workspace = true }
+http = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+mime = { workspace = true }
+argon2 = { workspace = true }
+ring = { workspace = true }
+base64 = { workspace = true }
+tracing = { workspace = true }
+figment = { workspace = true }

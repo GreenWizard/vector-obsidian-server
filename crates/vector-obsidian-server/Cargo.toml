@@ -1,0 +1,29 @@
+[package]
+name = "vector-obsidian-server"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+authors = { workspace = true }
+rust-version = { workspace = true }
+
+[[bin]]
+name = "vector-obsidian-server"
+path = "src/main.rs"
+
+[dependencies]
+vos-core = { path = "../vos-core" }
+vos-api = { path = "../vos-api" }
+vos-cli = { path = "../vos-cli" }
+vos-ingest = { path = "../vos-ingest" }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+figment = { workspace = true }
+clap = { workspace = true }
