@@ -1,39 +1,44 @@
-//! Admin CLI commands.
+//! Command line: server (default), admin subcommands, migrations.
 
-use clap::{Args, Parser, Subcommand};
-use vos_core::{Config, Result};
-use vos_core::models::Scope;
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
 use sqlx::SqlitePool;
-use ulid::Ulid;
-use chrono::Utc;
-use argon2::{Config as ArgonConfig, ThreadMode, Variant, Version};
-use rand::Rng;
+use vos_api::projects::Projects;
+use vos_api::tokens::Tokens;
+use vos_core::{Config, CreateProjectRequest, CreateTokenRequest, Error, Result, Scope};
 
-/// CLI arguments.
-#[derive(Parser)]
-#[command(name = "vector-obsidian-server")]
-#[command(about = "Obsidian + sqlite-vec Knowledge Base for Pi Agent", long_about = None)]
+#[derive(Parser, Debug)]
+#[command(name = "vector-obsidian-server", version)]
+#[command(about = "Obsidian + sqlite-vec knowledge base for Pi Agent", long_about = None)]
 pub struct Cli {
+    /// Config file (default: ./config.toml, then /etc/vector-obsidian-server/config.toml)
+    #[arg(short, long, global = true, env = "VOS_CONFIG")]
+    pub config: Option<PathBuf>,
+
+    /// Without a subcommand the HTTP server runs.
     #[command(subcommand)]
-    pub command: Commands,
+    pub command: Option<Commands>,
 }
 
-/// Top-level commands.
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Run the HTTP server (default)
+    Serve,
     /// Admin subcommands
     Admin {
         #[command(subcommand)]
         command: AdminCommands,
     },
-    /// Run database migrations
-    Migrate,
-    /// Show version
-    Version,
+    /// Apply pending database migrations (or revert the last one)
+    Migrate {
+        /// Revert the most recently applied migration (drops its tables and data)
+        #[arg(long)]
+        revert: bool,
+    },
 }
 
-/// Admin subcommands.
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 pub enum AdminCommands {
     /// Project management
     Project {
@@ -52,18 +57,16 @@ pub enum AdminCommands {
     },
 }
 
-/// Project commands.
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 pub enum ProjectCommands {
-    /// Create a new project
+    /// Create a project (its folder must be inside vault.root; it is created if missing).
+    /// A running server picks it up within seconds.
     Create {
-        /// Project name
         #[arg(short, long)]
         name: String,
-        /// Vault path
+        /// Vault folder (default: {vault.root}/{name})
         #[arg(short, long)]
-        path: String,
-        /// Description
+        path: Option<String>,
         #[arg(short, long)]
         description: Option<String>,
     },
@@ -71,27 +74,24 @@ pub enum ProjectCommands {
     List,
 }
 
-/// Token commands.
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 pub enum TokenCommands {
-    /// Create a new token (returns plaintext token once)
+    /// Create a token (the plaintext token is printed once)
     Create {
-        /// Token name
         #[arg(short, long)]
         name: String,
-        /// Scopes (comma-separated: read,write,admin)
-        #[arg(short, long, value_delimiter = ',')]
+        /// Scopes, comma-separated: read, write, admin (write includes search, tasks, files)
+        #[arg(short, long, value_delimiter = ',', required = true)]
         scopes: Vec<Scope>,
-        /// TTL in days
-        #[arg(short, long, default_value = "90")]
-        ttl: u64,
-        /// Project IDs to restrict access (comma-separated)
+        /// Time to live: days as `90` or `90d`; `0` = never expires (default: auth.token_ttl_default_days)
+        #[arg(short, long, value_parser = parse_ttl_days)]
+        ttl: Option<u64>,
+        /// Restrict the token to these project ids or names (comma-separated; default: all projects)
         #[arg(long, value_delimiter = ',')]
         project_ids: Option<Vec<String>>,
     },
-    /// Revoke a token
+    /// Revoke a token (takes effect immediately, also on a running server)
     Revoke {
-        /// Token ID
         #[arg(short, long)]
         id: String,
     },
@@ -99,232 +99,184 @@ pub enum TokenCommands {
     List,
 }
 
-/// Database commands.
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 pub enum DbCommands {
-    /// Vacuum database
+    /// Vacuum the database
     Vacuum,
-    /// Show database stats
+    /// Show database statistics
     Stats,
 }
 
-/// Run the CLI.
-pub async fn run(cli: Cli, config: Config) -> Result<()> {
-    match cli.command {
-        Commands::Admin { command } => run_admin(command, config).await,
-        Commands::Migrate => run_migrate(config).await,
-        Commands::Version => {
-            println!("vector-obsidian-server {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
-        }
-    }
+/// Parse `90`, `90d` → days.
+pub fn parse_ttl_days(s: &str) -> std::result::Result<u64, String> {
+    let digits = s.trim().strip_suffix(['d', 'D']).unwrap_or(s.trim());
+    digits.parse::<u64>().map_err(|_| format!("invalid TTL '{s}': expected days, e.g. 90 or 90d"))
 }
 
-/// Run admin commands.
-pub async fn run_admin(command: AdminCommands, config: Config) -> Result<()> {
-    let pool = SqlitePool::connect(&format!("sqlite://{}", config.database.path.display())).await?;
+pub async fn run_migrate(config: &Config, revert: bool) -> Result<()> {
+    let pool = vos_api::db::connect(&config.database.path).await?;
+    if revert {
+        match vos_api::db::revert_last(&pool).await? {
+            Some(version) => println!("Reverted migration {version}"),
+            None => println!("No migration to revert"),
+        }
+    } else {
+        vos_api::db::migrate(&pool).await?;
+        println!("Database ready: {}", config.database.path.display());
+    }
+    Ok(())
+}
 
+pub async fn run_admin(command: AdminCommands, config: &Config) -> Result<()> {
+    let pool = vos_api::db::connect(&config.database.path).await?;
+    vos_api::db::ensure_migrated(&pool).await?;
     match command {
-        AdminCommands::Project { command } => run_project(command, pool).await,
+        AdminCommands::Project { command } => run_project(command, pool, config).await,
         AdminCommands::Token { command } => run_token(command, pool, config).await,
         AdminCommands::Db { command } => run_db(command, pool).await,
     }
 }
 
-/// Run project commands.
-async fn run_project(command: ProjectCommands, pool: SqlitePool) -> Result<()> {
+async fn run_project(command: ProjectCommands, pool: SqlitePool, config: &Config) -> Result<()> {
+    let projects = Projects::new(pool, config.vault.root.clone());
     match command {
         ProjectCommands::Create { name, path, description } => {
-            let project = vos_core::models::Project {
-                id: Ulid::generate().to_string(),
-                name,
-                description,
-                vault_path: path,
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
-            };
-
-            sqlx::query(
-                r#"INSERT INTO projects (id, name, description, vault_path, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?)"#
-            )
-            .bind(&project.id)
-            .bind(&project.name)
-            .bind(&project.description)
-            .bind(&project.vault_path)
-            .bind(project.created_at)
-            .bind(project.updated_at)
-            .execute(&pool)
-            .await?;
-
+            let project = projects.create(CreateProjectRequest { name, description, vault_path: path }).await?;
             println!("Created project: {} ({})", project.name, project.id);
-            Ok(())
+            println!("  Folder: {}", project.vault_path);
         }
         ProjectCommands::List => {
-            let projects = sqlx::query_as::<_, vos_core::models::Project>(
-                "SELECT * FROM projects ORDER BY created_at DESC"
-            )
-            .fetch_all(&pool)
-            .await?;
-
-            if projects.is_empty() {
+            let list = projects.list().await?;
+            if list.is_empty() {
                 println!("No projects found");
-            } else {
-                for p in projects {
-                    println!("{} - {} ({})", p.id, p.name, p.vault_path);
-                }
             }
-            Ok(())
+            for p in list {
+                println!("{}  {}  {}", p.id, p.name, p.vault_path);
+            }
         }
     }
+    Ok(())
 }
 
-/// Run token commands.
-async fn run_token(command: TokenCommands, pool: SqlitePool, config: Config) -> Result<()> {
+async fn run_token(command: TokenCommands, pool: SqlitePool, config: &Config) -> Result<()> {
+    let tokens = Tokens::new(pool.clone(), &config.auth)?;
     match command {
         TokenCommands::Create { name, scopes, ttl, project_ids } => {
-            let (plaintext, hash) = generate_token("vos");
-            let token_id = Ulid::generate().to_string();
-            let prefix = plaintext.split('_').take(2).collect::<Vec<_>>().join("_");
-
-            let expires_at = if ttl > 0 {
-                Some(Utc::now() + chrono::Duration::days(ttl as i64))
-            } else {
-                None
+            let projects = Projects::new(pool, config.vault.root.clone());
+            let project_ids = match project_ids {
+                Some(keys) => {
+                    let mut ids = Vec::new();
+                    for key in keys.iter().map(|k| k.trim()).filter(|k| !k.is_empty()) {
+                        ids.push(projects.get(key).await?.id);
+                    }
+                    Some(ids)
+                }
+                None => None,
             };
-
-            sqlx::query(
-                r#"INSERT INTO api_tokens (id, token_hash, token_prefix, name, scopes, project_ids, expires_at, created_at, last_used_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"#
-            )
-            .bind(&token_id)
-            .bind(&hash)
-            .bind(&prefix)
-            .bind(&name)
-            .bind(serde_json::to_string(&scopes)?)
-            .bind(project_ids.map(|ids| serde_json::to_string(&ids)).transpose()?)
-            .bind(expires_at)
-            .bind(Utc::now())
-            .bind(None::<chrono::DateTime<Utc>>)
-            .execute(&pool)
-            .await?;
-
+            let (token, plaintext) = tokens.create(CreateTokenRequest { name, scopes, ttl_days: ttl, project_ids }).await?;
             println!("Token created:");
-            println!("  ID: {}", token_id);
-            println!("  Name: {}", name);
-            println!("  Prefix: {}", prefix);
-            println!("  Scopes: {}", scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(","));
-            println!("  TTL: {} days", ttl);
-            if let Some(ids) = project_ids {
-                println!("  Project IDs: {}", ids.join(","));
-            } else {
-                println!("  Project IDs: (global)");
-            }
+            println!("  ID:       {}", token.id);
+            println!("  Name:     {}", token.name.as_deref().unwrap_or("-"));
+            println!("  Prefix:   {}", token.token_prefix);
+            println!("  Scopes:   {}", join(token.scopes.iter().map(Scope::as_str)));
+            println!("  Expires:  {}", token.expires_at.map(|e| e.to_rfc3339()).unwrap_or_else(|| "never".into()));
+            println!("  Projects: {}", token.project_ids.map(|ids| ids.join(",")).unwrap_or_else(|| "(global)".into()));
             println!();
-            println!("Plaintext token (save this - cannot be recovered):");
-            println!("{}", plaintext);
-            Ok(())
+            println!("Plaintext token (shown once, cannot be recovered):");
+            println!("{plaintext}");
         }
         TokenCommands::Revoke { id } => {
-            let result = sqlx::query("DELETE FROM api_tokens WHERE id = ?")
-                .bind(&id)
-                .execute(&pool)
-                .await?;
-
-            if result.rows_affected() > 0 {
-                println!("Token revoked: {}", id);
-            } else {
-                println!("Token not found: {}", id);
+            if !tokens.revoke(&id).await? {
+                return Err(Error::NotFound(format!("token {id} not found")));
             }
-            Ok(())
+            println!("Token revoked: {id}");
         }
         TokenCommands::List => {
-            let tokens = sqlx::query_as::<_, vos_core::models::ApiToken>(
-                "SELECT * FROM api_tokens ORDER BY created_at DESC"
-            )
-            .fetch_all(&pool)
-            .await?;
-
-            if tokens.is_empty() {
+            let list = tokens.list().await?;
+            if list.is_empty() {
                 println!("No tokens found");
-            } else {
-                for t in tokens {
-                    let scopes: Vec<Scope> = serde_json::from_str(&t.scopes).unwrap_or_default();
-                    let project_ids: Option<Vec<String>> = t.project_ids.and_then(|s| serde_json::from_str(&s).ok());
-                    println!("{} - {} - {} - scopes: {} - projects: {}",
-                        t.id,
-                        t.token_prefix,
-                        t.name.as_deref().unwrap_or("-"),
-                        scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(","),
-                        project_ids.map(|ids| ids.join(",")).unwrap_or_else(|| "(global)".to_string())
-                    );
-                }
             }
-            Ok(())
+            for t in list {
+                println!(
+                    "{}  {}  {}  scopes={}  projects={}  expires={}  last_used={}",
+                    t.id,
+                    t.token_prefix,
+                    t.name.as_deref().unwrap_or("-"),
+                    join(t.scopes.iter().map(Scope::as_str)),
+                    t.project_ids.map(|ids| ids.join(",")).unwrap_or_else(|| "(global)".into()),
+                    t.expires_at.map(|e| e.to_rfc3339()).unwrap_or_else(|| "never".into()),
+                    t.last_used_at.map(|e| e.to_rfc3339()).unwrap_or_else(|| "never".into()),
+                );
+            }
         }
     }
+    Ok(())
 }
 
-/// Run database commands.
 async fn run_db(command: DbCommands, pool: SqlitePool) -> Result<()> {
     match command {
         DbCommands::Vacuum => {
             sqlx::query("VACUUM").execute(&pool).await?;
             println!("Database vacuumed");
-            Ok(())
         }
         DbCommands::Stats => {
-            let projects = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM projects").fetch_one(&pool).await?;
-            let chunks = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM chunks").fetch_one(&pool).await?;
-            let tasks = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM tasks").fetch_one(&pool).await?;
-            let links = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM chunk_links").fetch_one(&pool).await?;
-            let tokens = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM api_tokens").fetch_one(&pool).await?;
-            let db_size = sqlx::query_scalar::<_, i64>("PRAGMA page_count * page_size").fetch_one(&pool).await?;
-
-            println!("Database Statistics:");
-            println!("  Projects: {}", projects);
-            println!("  Chunks: {}", chunks);
-            println!("  Tasks: {}", tasks);
-            println!("  Links: {}", links);
-            println!("  Tokens: {}", tokens);
-            println!("  Size: {} bytes ({:.2} MB)", db_size, db_size as f64 / 1024.0 / 1024.0);
-            Ok(())
+            let (projects, sources, chunks, links, embeds, tasks, tokens): (i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM projects),
+                        (SELECT COUNT(*) FROM (SELECT DISTINCT project_id, source_path FROM chunks)),
+                        (SELECT COUNT(*) FROM chunks),
+                        (SELECT COUNT(*) FROM chunk_links WHERE embed = 0),
+                        (SELECT COUNT(*) FROM chunk_links WHERE embed = 1),
+                        (SELECT COUNT(*) FROM tasks),
+                        (SELECT COUNT(*) FROM api_tokens)",
+            )
+            .fetch_one(&pool)
+            .await?;
+            let size = vos_api::db::size_bytes(&pool).await?;
+            println!("Database statistics:");
+            println!("  Projects: {projects}");
+            println!("  Sources:  {sources}");
+            println!("  Chunks:   {chunks}");
+            println!("  Links:    {links} (+ {embeds} embeds)");
+            println!("  Tasks:    {tasks}");
+            println!("  Tokens:   {tokens}");
+            println!("  Size:     {size} bytes ({:.2} MiB)", size as f64 / 1024.0 / 1024.0);
         }
     }
-}
-
-/// Run migrations.
-async fn run_migrate(config: Config) -> Result<()> {
-    let pool = SqlitePool::connect(&format!("sqlite://{}", config.database.path.display())).await?;
-    sqlx::migrate!("./migrations").run(&pool).await?;
-    println!("Migrations completed");
     Ok(())
 }
 
-/// Generate a token with argon2id hash.
-fn generate_token(prefix: &str) -> (String, String) {
-    let random_part: String = rand::thread_rng()
-        .sample_iter(&rand::distributions::Alphanumeric)
-        .take(32)
-        .map(char::from)
-        .collect();
-    let plaintext = format!("{}_{}", prefix, random_part);
+fn join<'a>(items: impl Iterator<Item = &'a str>) -> String {
+    items.collect::<Vec<_>>().join(",")
+}
 
-    let config = ArgonConfig {
-        variant: Variant::Argon2id,
-        version: Version::Version13,
-        mem_cost: 65536,
-        time_cost: 3,
-        lanes: 4,
-        thread_mode: ThreadMode::Parallel,
-        secret: &[],
-        ad: &[],
-        hash_length: 32,
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let salt: [u8; 16] = rand::thread_rng().gen();
-    let hash = argon2::hash_encoded(plaintext.as_bytes(), &salt, &config)
-        .expect("Failed to hash token");
+    #[test]
+    fn parses_ttl() {
+        assert_eq!(parse_ttl_days("90d"), Ok(90));
+        assert_eq!(parse_ttl_days("30"), Ok(30));
+        assert_eq!(parse_ttl_days("0"), Ok(0));
+        assert!(parse_ttl_days("3w").is_err());
+    }
 
-    (plaintext, hash)
+    #[test]
+    fn parses_cli() {
+        let cli = Cli::try_parse_from([
+            "vos", "admin", "token", "create", "--name", "pi-agent", "--scopes", "read,write", "--ttl", "90d", "--project-ids", "a,b",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Admin { command: AdminCommands::Token { command: TokenCommands::Create { scopes, ttl, project_ids, .. } } }) => {
+                assert_eq!(scopes, vec![Scope::Read, Scope::Write]);
+                assert_eq!(ttl, Some(90));
+                assert_eq!(project_ids, Some(vec!["a".to_string(), "b".to_string()]));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["vos", "admin", "token", "create", "--name", "x", "--scopes", "root"]).is_err());
+        assert!(matches!(Cli::try_parse_from(["vos", "migrate", "--revert"]).unwrap().command, Some(Commands::Migrate { revert: true })));
+        assert!(Cli::try_parse_from(["vos"]).unwrap().command.is_none());
+    }
 }

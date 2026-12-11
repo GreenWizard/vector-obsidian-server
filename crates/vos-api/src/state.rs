@@ -1,144 +1,153 @@
-//! Application state.
+//! Application state shared by all handlers.
 
-use std::sync::Arc;
-use vos_core::{Config, Result};
-use vos_core::services::*;
-use vos_core::repositories::*;
-use crate::repositories::*;
+use std::collections::HashSet;
 use std::path::PathBuf;
-use crate::services::*;
-use sqlx::SqlitePool;
-use vos_ingest::{IngestionPipeline, Chunker, OrtEmbedder, WikilinkExtractor};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-/// Application state shared across all handlers.
+use sqlx::SqlitePool;
+use tracing::{info, warn};
+use vos_core::{Config, EMBEDDING_DIM, Error, Project, Result, StatusResponse};
+use vos_ingest::{EmbeddingService, IngestJob, IngestQueue, IngestionPipeline, WatchManager};
+
+use crate::projects::Projects;
+use crate::search::Search;
+use crate::tasks::Tasks;
+use crate::tokens::Tokens;
+
+/// How often the server re-reads the project list, to follow projects created or deleted by the CLI.
+const PROJECT_SYNC_INTERVAL: Duration = Duration::from_secs(10);
+
 pub struct AppState {
-    config: Config,
-    pool: SqlitePool,
-    vault_root: PathBuf,
-    
-    // Services
-    project_service: ProjectServiceImpl,
-    token_service: TokenServiceImpl,
-    ingestion_service: IngestionServiceImpl,
-    search_service: SearchServiceImpl,
-    task_service: TaskServiceImpl,
-    spec_service: SpecServiceImpl,
-    attachment_service: AttachmentServiceImpl,
-    status_service: StatusServiceImpl,
-    
-    // Ingestion pipeline
-    pipeline: Option<Arc<IngestionPipeline>>,
+    pub config: Config,
+    pub pool: SqlitePool,
+    /// Every index write goes through this serial queue.
+    pub queue: IngestQueue,
+    pub projects: Projects,
+    pub tokens: Tokens,
+    pub tasks: Tasks,
+    pub search: Search,
+    /// `None` when file watching is disabled (tests).
+    watcher: Option<WatchManager>,
+    /// Projects being watched and indexed.
+    active: Mutex<HashSet<String>>,
+    started_at: Instant,
 }
 
 impl AppState {
-    /// Create new application state from config.
+    /// Production setup: open the (already migrated) database, load the embedding model, start
+    /// the ingest worker and the file watcher.
     pub async fn new(config: Config) -> Result<Self> {
-        // Ensure data directory exists
-        if let Some(parent) = config.database.path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+        let pool = crate::db::connect(&config.database.path).await?;
+        crate::db::ensure_migrated(&pool).await?;
+        let embeddings = config.embeddings.clone();
+        let embedder = tokio::task::spawn_blocking(move || vos_ingest::build_embedder(&embeddings))
+            .await
+            .map_err(|e| Error::Internal(format!("embedder init panicked: {e}")))??;
+        Self::from_parts(config, pool, embedder, true)
+    }
+
+    /// Assemble state from an open, migrated pool and an embedder (inside a Tokio runtime).
+    pub fn from_parts(config: Config, pool: SqlitePool, embedder: Arc<dyn EmbeddingService>, watch: bool) -> Result<Self> {
+        if embedder.dimension() != EMBEDDING_DIM {
+            return Err(Error::Validation(format!(
+                "the schema stores {EMBEDDING_DIM}-dim vectors but the embedder produces {}",
+                embedder.dimension()
+            )));
         }
-
-        // Connect to database
-        let pool = SqlitePool::connect(&format!("sqlite://{}", config.database.path.display())).await?;
-
-        // Run migrations
-        sqlx::migrate!("../../migrations").run(&pool).await?;
-
-        // Initialize services
-        let project_service = ProjectServiceImpl::new(pool.clone());
-        let token_service = TokenServiceImpl::new(pool.clone());
-        let search_service = SearchServiceImpl::new(pool.clone());
-        let task_service = TaskServiceImpl::new(pool.clone());
-        let spec_service = SpecServiceImpl::new(pool.clone(), config.vault.root.clone());
-        let attachment_service = AttachmentServiceImpl::new(pool.clone(), config.vault.root.clone());
-        let status_service = StatusServiceImpl::new(pool.clone());
-
-        // Ingestion pipeline (initialized later when embedder is ready)
-        let ingestion_service = IngestionServiceImpl::new(
-            vos_ingest::pipeline::IngestionPipeline::new(
-                pool.clone(),
-                Chunker::default(),
-                OrtEmbedder::new(
-                    &config.embeddings.model_path,
-                    &config.embeddings.tokenizer_path,
-                )?,
-                WikilinkExtractor::new()?,
-                vos_ingest::PipelineConfig {
-                    chunk_target_tokens: config.ingest.chunk_target_tokens,
-                    chunk_overlap_tokens: config.ingest.chunk_overlap_tokens,
-                },
-            )
-        );
-
+        let pipeline = Arc::new(IngestionPipeline::new(pool.clone(), embedder.clone(), &config.ingest));
+        let queue = IngestQueue::start(pipeline);
+        let watcher = if watch { Some(WatchManager::start(queue.clone(), config.ingest.debounce_ms)?) } else { None };
         Ok(Self {
+            projects: Projects::new(pool.clone(), config.vault.root.clone()),
+            tokens: Tokens::new(pool.clone(), &config.auth)?,
+            tasks: Tasks::new(pool.clone()),
+            search: Search::new(pool.clone(), embedder),
             config,
             pool,
-            vault_root: config.vault.root.clone(),
-            project_service,
-            token_service,
-            ingestion_service,
-            search_service,
-            task_service,
-            spec_service,
-            attachment_service,
-            status_service,
-            pipeline: None,
+            queue,
+            watcher,
+            active: Mutex::default(),
+            started_at: Instant::now(),
         })
     }
 
-    /// Initialize ingestion pipeline (called after embedder is ready).
-    pub fn init_pipeline(&mut self) -> Result<()> {
-        let pipeline = Arc::new(vos_ingest::pipeline::IngestionPipeline::new(
-            self.pool.clone(),
-            Chunker::new(vos_ingest::ChunkerConfig {
-                target_tokens: self.config.ingest.chunk_target_tokens,
-                overlap_tokens: self.config.ingest.chunk_overlap_tokens,
-            }),
-            OrtEmbedder::new(
-                &self.config.embeddings.model_path,
-                &self.config.embeddings.tokenizer_path,
-            )?,
-            WikilinkExtractor::new()?,
-            vos_ingest::PipelineConfig {
-                chunk_target_tokens: self.config.ingest.chunk_target_tokens,
-                chunk_overlap_tokens: self.config.ingest.chunk_overlap_tokens,
-            },
-        ));
-        self.pipeline = Some(pipeline.clone());
-        self.ingestion_service = IngestionServiceImpl::new((*pipeline).clone());
+    /// Watch and index every project, then keep following the project list.
+    pub async fn start_background(self: &Arc<Self>) -> Result<()> {
+        self.sync_projects().await?;
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(PROJECT_SYNC_INTERVAL);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let Some(state) = weak.upgrade() else { break };
+                if let Err(e) = state.sync_projects().await {
+                    warn!(error = %e, "project sync failed");
+                }
+            }
+        });
         Ok(())
     }
 
-    // Service accessors
-    pub fn projects(&self) -> &dyn ProjectService { &self.project_service }
-    pub fn tokens(&self) -> &dyn TokenService { &self.token_service }
-    pub fn ingestion(&self) -> &dyn IngestionService { &self.ingestion_service }
-    pub fn search(&self) -> &dyn SearchService { &self.search_service }
-    pub fn tasks(&self) -> &dyn TaskService { &self.task_service }
-    pub fn specs(&self) -> &dyn SpecService { &self.spec_service }
-    pub fn attachments(&self) -> &dyn AttachmentService { &self.attachment_service }
-    pub fn status(&self) -> &dyn StatusService { &self.status_service }
-
-    pub fn config(&self) -> &Config { &self.config }
-    pub fn pool(&self) -> &SqlitePool { &self.pool }
-    pub fn vault_root(&self) -> &PathBuf { &self.vault_root }
-}
-
-impl Clone for AppState {
-    fn clone(&self) -> Self {
-        Self {
-            config: self.config.clone(),
-            pool: self.pool.clone(),
-            vault_root: self.vault_root.clone(),
-            project_service: ProjectServiceImpl::new(self.pool.clone()),
-            token_service: TokenServiceImpl::new(self.pool.clone()),
-            ingestion_service: self.ingestion_service.clone(),
-            search_service: SearchServiceImpl::new(self.pool.clone()),
-            task_service: TaskServiceImpl::new(self.pool.clone()),
-            spec_service: SpecServiceImpl::new(self.pool.clone(), self.vault_root.clone()),
-            attachment_service: AttachmentServiceImpl::new(self.pool.clone(), self.vault_root.clone()),
-            status_service: StatusServiceImpl::new(self.pool.clone()),
-            pipeline: self.pipeline.clone(),
+    /// Activate projects that appeared in the database and deactivate deleted ones.
+    pub async fn sync_projects(&self) -> Result<()> {
+        let projects = self.projects.list().await?;
+        let current: HashSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+        let gone: Vec<String> =
+            self.active.lock().expect("poisoned").iter().filter(|id| !current.contains(id.as_str())).cloned().collect();
+        for id in gone {
+            self.deactivate_project(&id);
         }
+        for project in &projects {
+            self.activate_project(project);
+        }
+        Ok(())
+    }
+
+    /// Start watching a project and queue its full index (no-op if already active).
+    pub fn activate_project(&self, project: &Project) {
+        if !self.active.lock().expect("poisoned").insert(project.id.clone()) {
+            return;
+        }
+        let root = PathBuf::from(&project.vault_path);
+        if let Some(watcher) = &self.watcher {
+            if let Err(e) = watcher.add_project(&project.id, &root) {
+                warn!(project = %project.name, error = %e, "cannot watch project folder");
+            }
+        }
+        self.queue.enqueue(IngestJob::Project { project_id: project.id.clone(), root });
+        info!(project = %project.name, project_id = %project.id, "project activated");
+    }
+
+    pub fn deactivate_project(&self, project_id: &str) {
+        self.active.lock().expect("poisoned").remove(project_id);
+        if let Some(watcher) = &self.watcher {
+            watcher.remove_project(project_id);
+        }
+    }
+
+    /// Resolve a project by id or name and record its id on the request's log span.
+    pub async fn project(&self, id_or_name: &str) -> Result<Project> {
+        let project = self.projects.get(id_or_name).await?;
+        tracing::Span::current().record("project_id", project.id.as_str());
+        Ok(project)
+    }
+
+    pub async fn status(&self) -> Result<StatusResponse> {
+        let (total_projects, total_chunks, total_tasks): (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM projects), (SELECT COUNT(*) FROM chunks), (SELECT COUNT(*) FROM tasks)",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(StatusResponse {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            uptime_seconds: self.started_at.elapsed().as_secs(),
+            total_projects,
+            total_chunks,
+            total_tasks,
+            queue_depth: self.queue.depth(),
+            db_size_bytes: crate::db::size_bytes(&self.pool).await?,
+        })
     }
 }

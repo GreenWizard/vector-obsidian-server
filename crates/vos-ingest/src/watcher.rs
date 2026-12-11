@@ -1,182 +1,199 @@
-//! File system watcher for automatic ingestion.
+//! File system watcher: debounces `notify` events for all project folders and turns them into
+//! ingestion jobs. Changes inside `.obsidian/`, other hidden folders, `attachments/` and
+//! non-`.md` files (e.g. `.canvas`) are ignored.
 
-use crate::IngestionPipeline;
-use vos_core::{Result, Error};
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
-use tokio::time::timeout;
-use tracing::{info, warn, debug, error};
+use tokio::time::Instant;
+use tracing::{debug, info, warn};
+use vos_core::{Error, Result};
 
-/// File watcher for automatic ingestion.
-pub struct FileWatcher {
-    watcher: RecommendedWatcher,
-    rx: mpsc::Receiver<notify::Result<Event>>,
-    debounce_ms: u64,
-    pending: HashMap<PathBuf, tokio::time::Instant>,
+use crate::markdown;
+use crate::queue::{IngestJob, IngestQueue};
+
+struct Roots {
+    /// canonical project root → project id
+    by_root: HashMap<PathBuf, String>,
 }
 
-impl FileWatcher {
-    /// Create a new file watcher.
-    pub fn new(debounce_ms: u64) -> Result<Self> {
-        let (tx, rx) = mpsc::channel(1000);
-
-        let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            if let Err(e) = tx.blocking_send(res) {
-                error!("Failed to send watch event: {}", e);
-            }
-        })?;
-
-        Ok(Self {
-            watcher,
-            rx,
-            debounce_ms,
-            pending: HashMap::new(),
-        })
-    }
-
-    /// Watch a directory for Markdown file changes.
-    pub fn watch(&mut self, path: &Path) -> Result<()> {
-        self.watcher.watch(path, RecursiveMode::Recursive)
-            .map_err(|e| Error::Ingestion(format!("Failed to watch path: {e}")))?;
-        info!("Watching directory: {}", path.display());
-        Ok(())
-    }
-
-    /// Run the watcher loop, calling the handler for each debounced event.
-    pub async fn run<F, Fut>(mut self, mut handler: F) -> Result<()>
-    where
-        F: FnMut(&Event) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Result<()>> + Send,
-    {
-        let mut interval = tokio::time::interval(Duration::from_millis(100));
-
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    // Process debounced events
-                    let now = tokio::time::Instant::now();
-                    let debounce_duration = Duration::from_millis(self.debounce_ms);
-
-                    // Collect events that are ready to process
-                    let mut to_process = Vec::new();
-                    self.pending.retain(|path, timestamp| {
-                        if now.duration_since(*timestamp) >= debounce_duration {
-                            to_process.push(path.clone());
-                            false
-                        } else {
-                            true
-                        }
-                    });
-
-                    for path in to_process {
-                        // Create a synthetic event for the debounced path
-                        let event = Event {
-                            kind: EventKind::Modify(notify::event::ModifyKind::Data(notify::event::DataChange::Content)),
-                            paths: vec![path.clone()],
-                            attrs: Default::default(),
-                        };
-                        if let Err(e) = handler(&event).await {
-                            warn!("Handler error for {}: {}", path.display(), e);
-                        }
-                    }
-                }
-                event_result = self.rx.recv() => {
-                    match event_result {
-                        Some(Ok(event)) => {
-                            if self.should_process(&event) {
-                                self.handle_event(event.clone());
-                            }
-                        }
-                        Some(Err(e)) => {
-                            warn!("Watch error: {}", e);
-                        }
-                        None => {
-                            info!("Watch channel closed");
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Check if we should process this event (only .md files).
-    fn should_process(&self, event: &Event) -> bool {
-        event.paths.iter().any(|path| {
-            path.extension().map(|e| e == "md").unwrap_or(false)
-        })
-    }
-
-    /// Handle a file system event with debouncing.
-    fn handle_event(&mut self, event: Event) {
-        for path in event.paths {
-            let now = tokio::time::Instant::now();
-            self.pending.insert(path, now);
-        }
+impl Roots {
+    /// Map an absolute path to `(project_id, root, relative path)` (longest root wins).
+    fn locate(&self, path: &Path) -> Option<(String, PathBuf, PathBuf)> {
+        self.by_root
+            .iter()
+            .filter_map(|(root, id)| path.strip_prefix(root).ok().map(|rel| (root, id, rel)))
+            .max_by_key(|(root, _, _)| root.as_os_str().len())
+            .map(|(root, id, rel)| (id.clone(), root.clone(), rel.to_path_buf()))
     }
 }
 
-/// Create a watcher for a project.
-pub async fn create_project_watcher(
-    project_id: String,
-    vault_path: PathBuf,
-    pipeline: Arc<IngestionPipeline>,
-    debounce_ms: u64,
-) -> Result<()> {
-    let mut watcher = FileWatcher::new(debounce_ms)?;
-    watcher.watch(&vault_path)?;
+/// Watches every project's vault folder and feeds the [`IngestQueue`].
+#[derive(Clone)]
+pub struct WatchManager {
+    watcher: Arc<Mutex<RecommendedWatcher>>,
+    roots: Arc<Mutex<Roots>>,
+}
 
-    let handler = move |event: &Event| {
-        let project_id = project_id.clone();
-        let pipeline = pipeline.clone();
-        let vault_path = vault_path.clone();
-        // Clone event data to avoid lifetime issues
-        let paths: Vec<_> = event.paths.clone();
-        let kind = event.kind.clone();
-        
-        async move {
-            for path in &paths {
-                if let Ok(relative) = path.strip_prefix(&vault_path) {
-                    let relative_str = relative.to_string_lossy().to_string();
-                    
-                    match &kind {
-                        EventKind::Create(_) | EventKind::Modify(_) => {
-                            debug!("File changed: {}", relative_str);
-                            if let Err(e) = pipeline.ingest_file(&project_id, &vault_path, &relative_str).await {
-                                warn!("Failed to ingest {}: {}", relative_str, e);
-                            }
+impl WatchManager {
+    /// Create the watcher and spawn the debounce loop on the current Tokio runtime.
+    pub fn start(queue: IngestQueue, debounce_ms: u64) -> Result<Self> {
+        let (tx, rx) = mpsc::unbounded_channel::<notify::Result<Event>>();
+        let watcher = notify::recommended_watcher(move |res| {
+            let _ = tx.send(res);
+        })
+        .map_err(|e| Error::Ingestion(format!("failed to create file watcher: {e}")))?;
+        let roots = Arc::new(Mutex::new(Roots { by_root: HashMap::new() }));
+        tokio::spawn(debounce_loop(rx, roots.clone(), queue, Duration::from_millis(debounce_ms.max(10))));
+        Ok(Self { watcher: Arc::new(Mutex::new(watcher)), roots })
+    }
+
+    /// Start watching a project folder (created if missing).
+    pub fn add_project(&self, project_id: &str, root: &Path) -> Result<()> {
+        std::fs::create_dir_all(root)?;
+        let canonical = root.canonicalize()?;
+        let mut roots = self.roots.lock().expect("watch roots poisoned");
+        if roots.by_root.get(&canonical).is_some_and(|id| id == project_id) {
+            return Ok(());
+        }
+        self.watcher
+            .lock()
+            .expect("watcher poisoned")
+            .watch(&canonical, RecursiveMode::Recursive)
+            .map_err(|e| Error::Ingestion(format!("failed to watch {}: {e}", canonical.display())))?;
+        roots.by_root.insert(canonical.clone(), project_id.to_string());
+        info!(project_id, root = %canonical.display(), "watching project folder");
+        Ok(())
+    }
+
+    /// Stop watching a project folder.
+    pub fn remove_project(&self, project_id: &str) {
+        let mut roots = self.roots.lock().expect("watch roots poisoned");
+        let removed: Vec<PathBuf> =
+            roots.by_root.iter().filter(|(_, id)| *id == project_id).map(|(r, _)| r.clone()).collect();
+        for root in removed {
+            roots.by_root.remove(&root);
+            if let Err(e) = self.watcher.lock().expect("watcher poisoned").unwatch(&root) {
+                debug!(root = %root.display(), error = %e, "unwatch failed");
+            }
+        }
+    }
+
+    /// Number of watched project folders.
+    pub fn watched(&self) -> usize {
+        self.roots.lock().expect("watch roots poisoned").by_root.len()
+    }
+}
+
+async fn debounce_loop(
+    mut rx: mpsc::UnboundedReceiver<notify::Result<Event>>,
+    roots: Arc<Mutex<Roots>>,
+    queue: IngestQueue,
+    debounce: Duration,
+) {
+    let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(100).min(debounce));
+    loop {
+        tokio::select! {
+            msg = rx.recv() => match msg {
+                Some(Ok(event)) => {
+                    if matches!(event.kind, EventKind::Access(_)) {
+                        continue;
+                    }
+                    for path in event.paths {
+                        pending.insert(path, Instant::now());
+                    }
+                }
+                Some(Err(e)) => warn!(error = %e, "watch error"),
+                None => break,
+            },
+            _ = tick.tick() => {
+                let now = Instant::now();
+                let ready: Vec<PathBuf> = pending
+                    .iter()
+                    .filter(|(_, t)| now.duration_since(**t) >= debounce)
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                for path in ready {
+                    pending.remove(&path);
+                    let located = roots.lock().expect("watch roots poisoned").locate(&path);
+                    if let Some((project_id, root, rel)) = located {
+                        if let Some(job) = job_for(&project_id, &root, &rel, &path) {
+                            debug!(?job, "file change");
+                            queue.enqueue(job);
                         }
-                        EventKind::Remove(_) => {
-                            debug!("File removed: {}", relative_str);
-                            if let Err(e) = pipeline.delete_source(&project_id, &relative_str).await {
-                                warn!("Failed to delete source {}: {}", relative_str, e);
-                            }
-                        }
-                        _ => {}
                     }
                 }
             }
-            Ok(())
         }
-    };
+    }
+}
 
-    watcher.run(handler).await
+/// Decide what a settled change at `full` means. The event kind is not trusted (editors
+/// save via rename, events coalesce); the current state of the file system is.
+fn job_for(project_id: &str, root: &Path, rel: &Path, full: &Path) -> Option<IngestJob> {
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    if rel_str.is_empty() {
+        return None;
+    }
+    if full.is_dir() {
+        // A folder appeared (e.g. moved into the vault): rescan the project.
+        return markdown::is_watchable_dir(rel)
+            .then(|| IngestJob::Project { project_id: project_id.into(), root: root.to_path_buf() });
+    }
+    if full.exists() {
+        return markdown::is_indexable(rel)
+            .then(|| IngestJob::File { project_id: project_id.into(), root: root.to_path_buf(), path: rel_str });
+    }
+    // Gone: a note or a whole folder of notes. Removal covers both (and is a no-op otherwise).
+    markdown::is_watchable_dir(rel).then(|| IngestJob::Remove { project_id: project_id.into(), path: rel_str })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
 
-    #[tokio::test]
-    async fn test_watcher_creation() {
-        let watcher = FileWatcher::new(500);
-        assert!(watcher.is_ok());
+    #[test]
+    fn maps_changes_to_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::write(root.join("notes/a.md"), "x").unwrap();
+
+        let job = job_for("p", root, Path::new("notes/a.md"), &root.join("notes/a.md"));
+        assert!(matches!(job, Some(IngestJob::File { ref path, .. }) if path == "notes/a.md"));
+
+        let job = job_for("p", root, Path::new("notes/gone.md"), &root.join("notes/gone.md"));
+        assert!(matches!(job, Some(IngestJob::Remove { ref path, .. }) if path == "notes/gone.md"));
+
+        let job = job_for("p", root, Path::new("notes"), &root.join("notes"));
+        assert!(matches!(job, Some(IngestJob::Project { .. })));
+
+        // a vanished folder, even one whose name looks like a file
+        let job = job_for("p", root, Path::new("v1.2"), &root.join("v1.2"));
+        assert!(matches!(job, Some(IngestJob::Remove { ref path, .. }) if path == "v1.2"));
+
+        assert!(job_for("p", root, Path::new(".obsidian/workspace.json"), &root.join(".obsidian/workspace.json")).is_none());
+        std::fs::create_dir_all(root.join("canvas")).unwrap();
+        std::fs::write(root.join("canvas/b.canvas"), "{}").unwrap();
+        assert!(job_for("p", root, Path::new("canvas/b.canvas"), &root.join("canvas/b.canvas")).is_none());
+        assert!(job_for("p", root, Path::new("attachments/x.png"), &root.join("attachments/x.png")).is_none());
+    }
+
+    #[test]
+    fn longest_root_wins() {
+        let roots = Roots {
+            by_root: HashMap::from([
+                (PathBuf::from("/vault"), "outer".to_string()),
+                (PathBuf::from("/vault/inner"), "inner".to_string()),
+            ]),
+        };
+        let (id, _, rel) = roots.locate(Path::new("/vault/inner/a.md")).unwrap();
+        assert_eq!((id.as_str(), rel.as_path()), ("inner", Path::new("a.md")));
+        assert!(roots.locate(Path::new("/elsewhere/a.md")).is_none());
     }
 }

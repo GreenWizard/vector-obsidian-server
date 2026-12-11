@@ -10,15 +10,7 @@ rust-version = { workspace = true }
 vos-core = { path = "../vos-core" }
 vos-api = { path = "../vos-api" }
 sqlx = { workspace = true }
-tokio = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-chrono = { workspace = true }
-uuid = { workspace = true }
-thiserror = { workspace = true }
-ulid = { workspace = true }
-anyhow = { workspace = true }
 clap = { workspace = true }
-tracing = { workspace = true }
-figment = { workspace = true }
-argon2 = { workspace = true }
+
+[lints]
+workspace = true

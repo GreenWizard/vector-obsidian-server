@@ -1,200 +1,181 @@
-//! Configuration for vector-obsidian-server.
+//! Configuration: TOML file + `VOS_*` environment overrides (figment).
 
-use figment::{Figment, providers::{Format, Toml, Env}};
+use figment::{
+    Figment,
+    providers::{Env, Format, Toml},
+};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// Root configuration loaded from TOML + environment variables.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// Config file locations tried (in order) when no explicit path is given.
+pub const DEFAULT_CONFIG_PATHS: &[&str] = &["config.toml", "/etc/vector-obsidian-server/config.toml"];
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Config {
-    #[serde(default)]
     pub server: ServerConfig,
-    #[serde(default)]
     pub database: DatabaseConfig,
-    #[serde(default)]
     pub vault: VaultConfig,
-    #[serde(default)]
     pub embeddings: EmbeddingsConfig,
-    #[serde(default)]
     pub ingest: IngestConfig,
-    #[serde(default)]
     pub auth: AuthConfig,
-    #[serde(default)]
     pub logging: LoggingConfig,
 }
 
 impl Config {
-    /// Load configuration from `config.toml` and environment variables.
-    ///
-    /// Environment variables override TOML values with prefix `VOS_`
-    /// and double-underscore for nesting (e.g., `VOS_SERVER__PORT=8080`).
-    pub fn load() -> crate::Result<Self> {
-        let figment = Figment::new()
-            .merge(Toml::file("config.toml"))
-            .merge(Env::prefixed("VOS_").split("__"));
-        Ok(figment.extract()?)
-    }
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            server: ServerConfig::default(),
-            database: DatabaseConfig::default(),
-            vault: VaultConfig::default(),
-            embeddings: EmbeddingsConfig::default(),
-            ingest: IngestConfig::default(),
-            auth: AuthConfig::default(),
-            logging: LoggingConfig::default(),
+    /// Load an explicit TOML file (which must exist) or the first existing entry of
+    /// [`DEFAULT_CONFIG_PATHS`], apply `VOS_<SECTION>__<KEY>` overrides, and validate.
+    pub fn load_from(path: Option<&Path>) -> crate::Result<Self> {
+        let mut figment = Figment::new();
+        match path {
+            Some(p) if !p.exists() => {
+                return Err(crate::Error::Validation(format!("config file not found: {}", p.display())));
+            }
+            Some(p) => figment = figment.merge(Toml::file(p)),
+            None => {
+                if let Some(p) = DEFAULT_CONFIG_PATHS.iter().map(Path::new).find(|p| p.exists()) {
+                    figment = figment.merge(Toml::file(p));
+                }
+            }
         }
+        let config: Config = figment.merge(Env::prefixed("VOS_").split("__")).extract()?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.embeddings.dimension != crate::EMBEDDING_DIM {
+            return Err(crate::Error::Validation(format!(
+                "embeddings.dimension = {}, but the database schema stores {}-dim vectors",
+                self.embeddings.dimension,
+                crate::EMBEDDING_DIM
+            )));
+        }
+        if self.ingest.chunk_target_tokens < 16 {
+            return Err(crate::Error::Validation("ingest.chunk_target_tokens must be at least 16".into()));
+        }
+        Ok(())
     }
 }
 
-/// HTTP server configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct ServerConfig {
-    #[serde(default = "default_host")]
     pub host: String,
-    #[serde(default = "default_port")]
     pub port: u16,
+    /// Maximum request body size (attachments, specs) in MiB.
+    pub max_body_mb: usize,
 }
-
-fn default_host() -> String { "0.0.0.0".into() }
-fn default_port() -> u16 { 8080 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
-        Self { host: default_host(), port: default_port() }
+        Self { host: "0.0.0.0".into(), port: 8080, max_body_mb: 50 }
     }
 }
 
-/// Database configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct DatabaseConfig {
-    #[serde(default = "default_db_path")]
     pub path: PathBuf,
 }
 
-fn default_db_path() -> PathBuf { "/var/lib/vector-obsidian-server/kb.db".into() }
-
 impl Default for DatabaseConfig {
     fn default() -> Self {
-        Self { path: default_db_path() }
+        Self { path: "/var/lib/vector-obsidian-server/kb.db".into() }
     }
 }
 
-/// Vault (file storage) configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct VaultConfig {
-    #[serde(default = "default_vault_root")]
+    /// Every project folder must live inside this directory.
     pub root: PathBuf,
 }
 
-fn default_vault_root() -> PathBuf { "/home/user/vault".into() }
-
 impl Default for VaultConfig {
     fn default() -> Self {
-        Self { root: default_vault_root() }
+        Self { root: "/home/user/vault".into() }
     }
 }
 
-/// Embeddings model configuration.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct EmbeddingsConfig {
-    #[serde(default = "default_model_path")]
-    pub model_path: PathBuf,
-    #[serde(default = "default_tokenizer_path")]
-    pub tokenizer_path: PathBuf,
-    #[serde(default = "default_dimension")]
-    pub dimension: usize,
-    #[serde(default = "default_num_threads")]
-    pub num_threads: usize,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EmbeddingProvider {
+    /// ONNX Runtime sentence-transformers model (production).
+    Onnx,
+    /// Deterministic feature hashing, no model files. Development and tests only.
+    Hash,
 }
 
-fn default_model_path() -> PathBuf { "/opt/vector-obsidian-server/models/paraphrase-multilingual-MiniLM-L6-v2-int8.onnx".into() }
-fn default_tokenizer_path() -> PathBuf { "/opt/vector-obsidian-server/models/tokenizer.json".into() }
-fn default_dimension() -> usize { 384 }
-fn default_num_threads() -> usize { 1 }
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct EmbeddingsConfig {
+    pub provider: EmbeddingProvider,
+    pub model_path: PathBuf,
+    pub tokenizer_path: PathBuf,
+    /// Path to libonnxruntime (.so/.dylib). Falls back to `ORT_DYLIB_PATH`, then the system library path.
+    pub ort_dylib_path: Option<PathBuf>,
+    /// Must be 384 (the schema's vector size); checked at startup against the model's output.
+    pub dimension: usize,
+    pub num_threads: usize,
+    /// Model input limit in tokens. Chunks (`ingest.chunk_target_tokens`) plus the title/heading
+    /// prefix must fit, so keep it well above the chunk size.
+    pub max_seq_len: usize,
+}
 
 impl Default for EmbeddingsConfig {
     fn default() -> Self {
         Self {
-            model_path: default_model_path(),
-            tokenizer_path: default_tokenizer_path(),
-            dimension: default_dimension(),
-            num_threads: default_num_threads(),
+            provider: EmbeddingProvider::Onnx,
+            model_path: "/opt/vector-obsidian-server/models/paraphrase-multilingual-MiniLM-L12-v2-int8.onnx".into(),
+            tokenizer_path: "/opt/vector-obsidian-server/models/tokenizer.json".into(),
+            ort_dylib_path: None,
+            dimension: crate::EMBEDDING_DIM,
+            num_threads: 1,
+            max_seq_len: 512,
         }
     }
 }
 
-/// Ingestion pipeline configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct IngestConfig {
-    #[serde(default = "default_chunk_target")]
+    /// Chunk size in model tokens.
     pub chunk_target_tokens: usize,
-    #[serde(default = "default_chunk_overlap")]
     pub chunk_overlap_tokens: usize,
-    #[serde(default = "default_debounce_ms")]
     pub debounce_ms: u64,
 }
 
-fn default_chunk_target() -> usize { 256 }
-fn default_chunk_overlap() -> usize { 32 }
-fn default_debounce_ms() -> u64 { 500 }
-
 impl Default for IngestConfig {
     fn default() -> Self {
-        Self {
-            chunk_target_tokens: default_chunk_target(),
-            chunk_overlap_tokens: default_chunk_overlap(),
-            debounce_ms: default_debounce_ms(),
-        }
+        Self { chunk_target_tokens: 256, chunk_overlap_tokens: 32, debounce_ms: 500 }
     }
 }
 
-/// Authentication configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct AuthConfig {
-    #[serde(default = "default_token_ttl_days")]
     pub token_ttl_default_days: u64,
-    #[serde(default = "default_argon2_mem")]
     pub argon2_memory_kib: u32,
-    #[serde(default = "default_argon2_iter")]
     pub argon2_iterations: u32,
-    #[serde(default = "default_argon2_parallelism")]
     pub argon2_parallelism: u32,
 }
 
-fn default_token_ttl_days() -> u64 { 90 }
-fn default_argon2_mem() -> u32 { 65536 }
-fn default_argon2_iter() -> u32 { 3 }
-fn default_argon2_parallelism() -> u32 { 4 }
-
 impl Default for AuthConfig {
     fn default() -> Self {
-        Self {
-            token_ttl_default_days: default_token_ttl_days(),
-            argon2_memory_kib: default_argon2_mem(),
-            argon2_iterations: default_argon2_iter(),
-            argon2_parallelism: default_argon2_parallelism(),
-        }
+        Self { token_ttl_default_days: 90, argon2_memory_kib: 65536, argon2_iterations: 3, argon2_parallelism: 4 }
     }
 }
 
-/// Logging configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct LoggingConfig {
-    #[serde(default = "default_log_level")]
     pub level: String,
-    #[serde(default = "default_json_logging")]
     pub json: bool,
 }
 
-fn default_log_level() -> String { "info".into() }
-fn default_json_logging() -> bool { true }
-
 impl Default for LoggingConfig {
     fn default() -> Self {
-        Self { level: default_log_level(), json: default_json_logging() }
+        Self { level: "info".into(), json: true }
     }
 }

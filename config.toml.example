@@ -1,0 +1,38 @@
+# vector-obsidian-server configuration.
+# Looked up at --config / $VOS_CONFIG, else ./config.toml, else /etc/vector-obsidian-server/config.toml.
+# Every key can be overridden by environment variables: VOS_<SECTION>__<KEY>, e.g. VOS_SERVER__PORT=9090.
+
+[server]
+host = "0.0.0.0"
+port = 8080
+max_body_mb = 50            # request size limit (attachments)
+
+[database]
+path = "/var/lib/vector-obsidian-server/kb.db"
+
+[vault]
+root = "/home/user/vault"   # every project folder must live inside this directory
+
+[embeddings]
+provider = "onnx"           # "onnx" (production) or "hash" (no model; dev/tests only)
+model_path = "/opt/vector-obsidian-server/models/paraphrase-multilingual-MiniLM-L12-v2-int8.onnx"
+tokenizer_path = "/opt/vector-obsidian-server/models/tokenizer.json"
+# ort_dylib_path = "/opt/vector-obsidian-server/lib/libonnxruntime.so"   # else $ORT_DYLIB_PATH, else system lib path
+dimension = 384             # must be 384: the schema stores 384-dim vectors
+max_seq_len = 512           # model input limit; must fit a chunk plus its title/heading prefix
+num_threads = 1
+
+[ingest]
+chunk_target_tokens = 256   # counted with the model tokenizer
+chunk_overlap_tokens = 32
+debounce_ms = 500
+
+[auth]
+token_ttl_default_days = 90
+argon2_memory_kib = 65536
+argon2_iterations = 3
+argon2_parallelism = 4
+
+[logging]
+level = "info"              # RUST_LOG overrides
+json = true

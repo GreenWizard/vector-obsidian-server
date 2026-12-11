@@ -1,7 +1,6 @@
 # Rust
 /target/
 **/*.rs.bk
-Cargo.lock
 
 # IDE
 .idea/
@@ -18,14 +17,16 @@ config.toml
 .env.local
 
 # Data
-/var/lib/kb-server/
 *.db
 *.db-wal
 *.db-shm
 
 # Models (downloaded separately)
 /models/
-/opt/kb-server/models/
 
 # Logs
 *.log
+
+# Python (mcp/)
+__pycache__/
+.ruff_cache/

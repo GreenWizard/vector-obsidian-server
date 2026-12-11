@@ -1,0 +1,20 @@
+[Unit]
+Description=vector-obsidian-server knowledge base
+After=network.target
+
+[Service]
+Type=simple
+User=vector-obsidian-server
+Group=vector-obsidian-server
+ExecStart=/usr/local/bin/vector-obsidian-server --config /etc/vector-obsidian-server/config.toml
+Environment=ORT_DYLIB_PATH=/opt/vector-obsidian-server/lib/libonnxruntime.so
+Restart=on-failure
+RestartSec=5
+# Needs write access to the database directory and to the vault (Specs/Attachments API).
+StateDirectory=vector-obsidian-server
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

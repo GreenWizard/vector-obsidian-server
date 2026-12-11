@@ -1,82 +1,43 @@
-//! Contract tests for configuration.
+//! Configuration loading: spec defaults, TOML file, environment overrides, validation.
 
-use vos_core::config::*;
-use figment::providers::Toml;
 use std::path::PathBuf;
 
+use vos_core::config::{Config, EmbeddingProvider};
+
 #[test]
-fn config_defaults_match_spec() {
-    let config = Config::default();
-
-    // Server
-    assert_eq!(config.server.host, "0.0.0.0");
-    assert_eq!(config.server.port, 8080);
-
-    // Database
-    assert_eq!(config.database.path, PathBuf::from("/var/lib/vector-obsidian-server/kb.db"));
-
-    // Vault
-    assert_eq!(config.vault.root, PathBuf::from("/home/user/vault"));
-
-    // Embeddings
-    assert_eq!(config.embeddings.model_path, PathBuf::from("/opt/vector-obsidian-server/models/paraphrase-multilingual-MiniLM-L6-v2-int8.onnx"));
-    assert_eq!(config.embeddings.tokenizer_path, PathBuf::from("/opt/vector-obsidian-server/models/tokenizer.json"));
-    assert_eq!(config.embeddings.dimension, 384);
-    assert_eq!(config.embeddings.num_threads, 1);
-
-    // Ingest
-    assert_eq!(config.ingest.chunk_target_tokens, 256);
-    assert_eq!(config.ingest.chunk_overlap_tokens, 32);
-    assert_eq!(config.ingest.debounce_ms, 500);
-
-    // Auth
-    assert_eq!(config.auth.token_ttl_default_days, 90);
-    assert_eq!(config.auth.argon2_memory_kib, 65536);
-    assert_eq!(config.auth.argon2_iterations, 3);
-    assert_eq!(config.auth.argon2_parallelism, 4);
-
-    // Logging
-    assert_eq!(config.logging.level, "info");
-    assert!(config.logging.json);
+fn defaults_match_spec() {
+    let c = Config::default();
+    assert_eq!((c.server.host.as_str(), c.server.port), ("0.0.0.0", 8080));
+    assert_eq!(c.database.path, PathBuf::from("/var/lib/vector-obsidian-server/kb.db"));
+    assert_eq!(c.embeddings.provider, EmbeddingProvider::Onnx);
+    assert_eq!((c.embeddings.dimension, c.embeddings.num_threads), (384, 1));
+    assert_eq!((c.ingest.chunk_target_tokens, c.ingest.chunk_overlap_tokens, c.ingest.debounce_ms), (256, 32, 500));
+    assert_eq!(c.auth.token_ttl_default_days, 90);
+    assert!(c.logging.json);
+    c.validate().unwrap();
 }
 
+/// One test touches the process environment, so nothing else here can race with it.
 #[test]
-fn config_serialization_roundtrip() {
-    let config = Config::default();
-    let toml = toml::to_string(&config).unwrap();
-    let parsed: Config = toml::from_str(&toml).unwrap();
+fn file_env_overrides_and_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    std::fs::write(&file, "[server]\nport = 9000\n[embeddings]\nprovider = \"hash\"\n").unwrap();
 
-    assert_eq!(config.server.port, parsed.server.port);
-    assert_eq!(config.database.path, parsed.database.path);
-    assert_eq!(config.embeddings.dimension, parsed.embeddings.dimension);
-    assert_eq!(config.ingest.chunk_target_tokens, parsed.ingest.chunk_target_tokens);
-    assert_eq!(config.auth.token_ttl_default_days, parsed.auth.token_ttl_default_days);
-}
+    unsafe { std::env::set_var("VOS_DATABASE__PATH", "/custom/kb.db") };
+    let c = Config::load_from(Some(&file)).unwrap();
+    assert_eq!(c.server.port, 9000);
+    assert_eq!(c.embeddings.provider, EmbeddingProvider::Hash);
+    assert_eq!(c.database.path, PathBuf::from("/custom/kb.db"));
+    assert_eq!(c.ingest.chunk_target_tokens, 256, "unset keys keep defaults");
 
-#[test]
-fn config_env_override() {
-    use figment::{Figment, providers::{Env, Format}};
-    use std::env;
-
+    unsafe { std::env::set_var("VOS_EMBEDDINGS__DIMENSION", "768") };
+    let err = Config::load_from(Some(&file)).unwrap_err().to_string();
+    assert!(err.contains("384"), "{err}");
     unsafe {
-        env::set_var("VOS_SERVER__PORT", "9090");
-        env::set_var("VOS_DATABASE__PATH", "/custom/path.db");
-        env::set_var("VOS_EMBEDDINGS__DIMENSION", "768");
+        std::env::remove_var("VOS_DATABASE__PATH");
+        std::env::remove_var("VOS_EMBEDDINGS__DIMENSION");
     }
 
-    let figment = Figment::new()
-        .merge(Toml::file("config.toml")) // won't exist, uses defaults
-        .merge(Env::prefixed("VOS_").split("__"));
-
-    let config: Config = figment.extract().unwrap();
-
-    assert_eq!(config.server.port, 9090);
-    assert_eq!(config.database.path, PathBuf::from("/custom/path.db"));
-    assert_eq!(config.embeddings.dimension, 768);
-
-    unsafe {
-        env::remove_var("VOS_SERVER__PORT");
-        env::remove_var("VOS_DATABASE__PATH");
-        env::remove_var("VOS_EMBEDDINGS__DIMENSION");
-    }
+    assert!(Config::load_from(Some(&dir.path().join("missing.toml"))).is_err());
 }

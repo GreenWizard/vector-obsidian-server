@@ -111,7 +111,7 @@ CREATE TABLE api_tokens (
     token_hash      TEXT NOT NULL,          -- Argon2id(token)
     token_prefix    TEXT NOT NULL,          -- "vos_abc123"
     name            TEXT,                   -- "pi-agent", "ci-cd", "human-cli"
-    scopes          TEXT NOT NULL,          -- JSON: ["read","write","admin","search","tasks:read","tasks:write"]
+    scopes          TEXT NOT NULL,          -- JSON: ["read","write","admin"] (hierarchical; write covers search/tasks/files)
     project_ids     TEXT,                   -- JSON array of project_ids; NULL = all projects (global)
     expires_at      TIMESTAMP,              -- NULL = no expiry
     created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -232,12 +232,12 @@ vector-obsidian-server                          # Run HTTP server
 vector-obsidian-server admin                    # Admin subcommands
 vector-obsidian-server admin project create --name "my-proj" --path "/vault/my-proj"
 vector-obsidian-server admin project list
-vector-obsidian-server admin token create --name "pi-agent" --scopes read,write,search,tasks:read,tasks:write --ttl 90d [--project-ids proj1,proj2]
+vector-obsidian-server admin token create --name "pi-agent" --scopes write --ttl 90d [--project-ids proj1,proj2]
 vector-obsidian-server admin token revoke --id <token_id>
 vector-obsidian-server admin token list
 vector-obsidian-server admin db vacuum
 vector-obsidian-server admin db stats
-vector-obsidian-server migrate                  # Run sqlx migrations (up/down)
+vector-obsidian-server migrate [--revert]       # Apply sqlx migrations (up) / revert the last one (down)
 vector-obsidian-server --version
 vector-obsidian-server --help
 ```
@@ -259,7 +259,7 @@ path = "/var/lib/vector-obsidian-server/kb.db"
 root = "/home/user/vault"           # contains project folders
 
 [embeddings]
-model_path = "/opt/vector-obsidian-server/models/paraphrase-multilingual-MiniLM-L6-v2-int8.onnx"
+model_path = "/opt/vector-obsidian-server/models/paraphrase-multilingual-MiniLM-L12-v2-int8.onnx"
 tokenizer_path = "/opt/vector-obsidian-server/models/tokenizer.json"
 dimension = 384
 num_threads = 1
@@ -280,7 +280,7 @@ level = "info"
 json = true
 ```
 
-Environment variables override (e.g., `KB_SERVER__DATABASE__PATH=/custom/path.db`).
+Environment variables override (e.g., `VOS_DATABASE__PATH=/custom/path.db`).
 
 ---
 
@@ -328,7 +328,6 @@ User=vector-obsidian-server
 ExecStart=/usr/local/bin/vector-obsidian-server
 Restart=on-failure
 Environment=RUST_LOG=info
-AmbientCapabilities=CAP_DAC_OVERRIDE
 
 [Install]
 WantedBy=multi-user.target
@@ -376,4 +375,83 @@ q15: Option A — Subcommands in Same Binary (vector-obsidian-server admin proje
 
 ---
 
-**Status:** SPEC COMPLETE — Ready for implementation
+---
+
+## 11. Implementation Notes (v0.1)
+
+Where the implementation differs from or refines the text above:
+
+- **Schema**
+  - `chunks` has an explicit `rid INTEGER PRIMARY KEY` (`id` stays the unique text id), so the rowid
+    shared with `chunks_fts` / `chunks_vec` survives `VACUUM`.
+  - `chunks` adds `aliases` (title + frontmatter aliases, FTS-indexed) and `note` (lower-cased file
+    name, indexed, for wikilink lookup).
+  - `chunks_vec` has `project_id` as a sqlite-vec partition key: a project-filtered search runs one
+    KNN query per project, so a small project is never crowded out by a large one.
+  - `chunk_links` drops `resolved_chunk_id` (links are resolved at query time, q4) and adds `embed`
+    (1 for `![[…]]`).
+  - `api_tokens.token_prefix` is unique. `completed_at` is maintained by the application.
+  - Migrations are reversible (`*.up.sql` / `*.down.sql`) and explicit: the server and the admin
+    commands refuse to run on an unmigrated database.
+- **Chunk ids**: SHA256 of `project_id`, `source_path`, `chunk_idx` and the chunk hash (project id
+  added so equal files in two projects do not collide).
+- **Chunking**
+  - Sizes are counted with the embedding model's tokenizer.
+  - Chunks are whole top-level Markdown blocks copied verbatim. An oversized code block is split at
+    line boundaries and every piece is re-fenced.
+  - Overlap repeats whole trailing lines of prose, never code or tables.
+  - Tags and links are taken from a chunk's own content, not from its overlap.
+- **Embeddings**
+  - The model input is `title + heading_path + chunk text`, truncated at `embeddings.max_seq_len`
+    (default 512, so a 256-token chunk is never cut).
+  - `embeddings.dimension` must be 384, the schema's vector size.
+  - `embeddings.provider = "hash"` gives a model-free lexical embedder for dev/tests.
+  - No multilingual MiniLM-*L6* model is published; `paraphrase-multilingual-MiniLM-L12-v2` (INT8
+    ONNX, 384 dim) stands in.
+- **Wikilinks**
+  - Stored raw and resolved at query time.
+  - Every search result carries its chunk's links and embeds, each with the note/heading it
+    resolves to (`[[note]]` matches `note.md` anywhere in the project, case-insensitively, shortest
+    path first; `#Heading` picks the chunk under that heading).
+  - Links inside code are ignored. `[[#Heading]]` links to the same note.
+- **Tokens**
+  - `vos_` + 8-char lookup id + 32-char secret; the first 12 chars are the visible prefix.
+  - Only the Argon2id check is cached; the token row is read on every request, so revocation and
+    expiry (also through the CLI) apply immediately.
+- **Scopes**: only `read`, `write`, `admin` (hierarchical). `write` covers search, tasks and files.
+- **Projects**
+  - Folders must lie inside `vault.root`.
+  - Wherever a `project_id` is accepted, the project name works too.
+  - Path-addressed endpoints take `project_id` from the query or JSON body.
+  - The server re-reads the project list every 10 s, so projects created or deleted with the CLI are
+    picked up without a restart.
+- **Search (keyword side)**: English and Russian stopwords are dropped from the BM25 query, and a
+  chunk counts as a keyword hit only if it contains at least half of the query's content words.
+  Without this, function words ("how", "как") and single shared words outranked strong vector
+  matches in the fusion, which broke cross-lingual search. Fusion itself stays plain RRF (k=60).
+- **Ingestion**
+  - All index writes go through one serial queue.
+  - Spec and source endpoints wait for their indexing before responding.
+  - The watcher's later event for the same file is skipped by content hash.
+  - `DELETE /sources/{path}` accepts a file or a folder and removes index entries only. The vault is
+    the source of truth, so the next change to those files, or the next re-index, brings them back.
+- **Specs**
+  - Frontmatter is strict: only `title`, `tags`, `date`, `aliases`, `status`, `project` are allowed.
+    `tags` and `aliases` may be a string or a list.
+  - `template: <name>` (or `"{{template: <name>}}"`) on create starts the note from
+    `templates/<name>.md`: its frontmatter supplies defaults, and `{{title}}`, `{{date}}`,
+    `{{time}}` are filled in.
+  - Vault files without frontmatter are still indexed; the strict schema applies to API writes.
+- **Attachments**: `POST /attachments` returns 409 for an existing path unless the multipart field
+  `overwrite=true` is sent.
+- **Tasks**
+  - PATCH distinguishes absent fields (kept) from `null` (cleared, e.g. to unassign).
+  - Polling: with `since`, `GET /tasks` returns the oldest change first. Pass `since` + `since_id`
+    (the last task's `updated_at` and `id`) to page without skipping tasks that share a timestamp.
+- **Extra endpoints**: `GET /specs`, `GET /attachments` (lists), `POST /projects/{id}/ingest`
+  (re-index, backs the MCP wrapper's `vos_ingest`).
+- **Queries**: runtime-checked `sqlx::query` instead of `query!` macros. Compile-time checking would
+  need a prepared offline cache built against a database with sqlite-vec loaded.
+- **Not built yet**: the Python MCP wrapper (§9).
+
+**Status:** v0.1 implemented

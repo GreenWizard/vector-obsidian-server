@@ -17,12 +17,12 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 # Core
-sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "sqlite", "chrono", "uuid", "json", "migrate"] }
+sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "sqlite", "chrono", "json", "migrate"] }
 tokio = { version = "1.40", features = ["full", "macros", "rt-multi-thread"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
-uuid = { version = "1.8", features = ["serde", "v7", "fast-rng"] }
+rand = { version = "0.8" }
 thiserror = "1.0"
 async-trait = "0.1"
 tracing = "0.1"
@@ -31,33 +31,38 @@ figment = { version = "0.10", features = ["toml", "env"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 anyhow = "1.0"
 ulid = "3.0"
+bytemuck = "1"
 
 # Crypto
 argon2 = { version = "0.5", features = ["std"] }
-ring = "0.17"
-base64 = "0.22"
 
 # HTTP / API
 axum = { version = "0.7", features = ["json", "multipart"] }
-axum-extra = { version = "0.9", features = ["typed-header"] }
-http = "1.0"
+axum-extra = { version = "0.9", features = ["query"] }
 tower = { version = "0.4", features = ["util"] }
-tower-http = { version = "0.5", features = ["trace", "cors"] }
-mime = "0.3"
+tower-http = { version = "0.5", features = ["trace", "request-id", "util"] }
+mime_guess = "2"
 
 # Ingest
 notify = "6.1"
 pulldown-cmark = "0.12"
-pulldown-cmark-to-cmark = "23.0"
 regex = "1.10"
 
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+
+# Storage
+libsqlite3-sys = "0.30"   # same version sqlx 0.8 bundles; used only to register sqlite-vec
+sqlite-vec = "0.1.6"
+
 # ONNX / Embeddings
-ort = { version = "2.0.0-rc.15", features = ["load-dynamic"] }
-ndarray = "0.16"
+# load-dynamic: libonnxruntime is loaded at runtime (ORT_DYLIB_PATH or embeddings.ort_dylib_path).
+# api-20 keeps compatibility with ONNX Runtime >= 1.20.
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "tracing", "api-20"] }
 tokenizers = "0.20"
 
 # Testing
-testcontainers = { version = "0.19", features = ["sqlite"] }
+tempfile = "3.10"
 
 [workspace.lints.rust]
 rust_2024_compatibility = "warn"

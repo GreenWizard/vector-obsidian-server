@@ -1,25 +1,25 @@
-//! Domain models for vector-obsidian-server.
-//!
-//! These are the core data structures that represent the system's entities.
-//! All models use ULIDs for IDs (time-sortable, URL-safe).
+//! Domain models (database rows and API bodies).
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::FromRow;
-use ulid::Ulid;
-use uuid::Uuid;
+use sqlx::types::Json;
 
-/// Generate a new ULID.
+/// New ULID (time-sortable, URL-safe).
 pub fn new_id() -> String {
-    Ulid::generate().to_string()
+    ulid::Ulid::generate().to_string()
 }
 
-/// Generate a new UUID v7 (time-ordered).
-pub fn new_uuid() -> String {
-    Uuid::now_v7().to_string()
+/// Deserialize a field that distinguishes "absent" (`None`) from explicit `null` (`Some(None)`),
+/// so PATCH requests can clear nullable columns.
+fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
 }
 
-/// Project represents a knowledge vault.
+// ---------------------------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------------------------
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Project {
     pub id: String,
@@ -30,29 +30,21 @@ pub struct Project {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Request to create a project.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `vault_path` defaults to `{vault.root}/{name}` and must lie inside `vault.root`.
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct CreateProjectRequest {
     pub name: String,
+    #[serde(default)]
     pub description: Option<String>,
-    pub vault_path: String,
+    #[serde(default)]
+    pub vault_path: Option<String>,
 }
 
-/// API token with hashed storage.
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
-pub struct ApiToken {
-    pub id: String,
-    pub token_hash: String,
-    pub token_prefix: String,
-    pub name: Option<String>,
-    pub scopes: String, // JSON array: ["read", "write", "admin"]
-    pub project_ids: Option<String>, // JSON array or null for global
-    pub expires_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub last_used_at: Option<DateTime<Utc>>,
-}
+// ---------------------------------------------------------------------------------------------
+// Tokens
+// ---------------------------------------------------------------------------------------------
 
-/// Token scopes.
+/// Token scopes, hierarchical: `admin` > `write` > `read`. `write` covers search, tasks and files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
@@ -70,85 +62,76 @@ impl Scope {
         }
     }
 
-    pub fn from_str(s: &str) -> Option<Self> {
-        match s {
-            "read" => Some(Scope::Read),
-            "write" => Some(Scope::Write),
-            "admin" => Some(Scope::Admin),
-            _ => None,
+    /// Whether a token holding `self` satisfies `required`.
+    pub fn satisfies(&self, required: Scope) -> bool {
+        match required {
+            Scope::Read => true,
+            Scope::Write => matches!(self, Scope::Write | Scope::Admin),
+            Scope::Admin => matches!(self, Scope::Admin),
         }
     }
 }
 
-/// Request to create a token (CLI only).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateTokenRequest {
-    pub name: String,
-    pub scopes: Vec<Scope>,
-    pub ttl_days: Option<u64>,
-    pub project_ids: Option<Vec<String>>,
+impl std::str::FromStr for Scope {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "read" => Ok(Scope::Read),
+            "write" => Ok(Scope::Write),
+            "admin" => Ok(Scope::Admin),
+            other => Err(format!("invalid scope '{other}' (expected read, write or admin)")),
+        }
+    }
 }
 
-/// Token response (without hash).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TokenResponse {
+impl std::fmt::Display for Scope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Stored API token. Serializes without the hash.
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct ApiToken {
     pub id: String,
+    #[serde(skip_serializing)]
+    pub token_hash: String,
     pub token_prefix: String,
     pub name: Option<String>,
-    pub scopes: Vec<Scope>,
-    pub project_ids: Option<Vec<String>>,
+    pub scopes: Json<Vec<Scope>>,
+    /// `None` = all projects.
+    pub project_ids: Option<Json<Vec<String>>>,
     pub expires_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
 }
 
-/// Validated token claims for request context.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+pub struct CreateTokenRequest {
+    pub name: String,
+    pub scopes: Vec<Scope>,
+    /// `None` = configured default, `Some(0)` = never expires.
+    pub ttl_days: Option<u64>,
+    pub project_ids: Option<Vec<String>>,
+}
+
+/// Verified token, attached to the request.
+#[derive(Debug, Clone)]
 pub struct TokenClaims {
     pub token_id: String,
     pub scopes: Vec<Scope>,
-    pub project_ids: Option<Vec<String>>, // None = global access
+    /// `None` = all projects.
+    pub project_ids: Option<Vec<String>>,
 }
 
-/// Knowledge chunk (vector + metadata).
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
-pub struct Chunk {
-    pub id: String,
-    pub project_id: String,
-    pub source_path: String,
-    pub source_hash: String,
-    pub chunk_idx: i32,
-    pub chunk_text: String,
-    pub heading_path: Option<String>,
-    pub frontmatter: Option<String>, // JSON
-    pub tags: Option<String>, // JSON array
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
+// ---------------------------------------------------------------------------------------------
+// Tasks
+// ---------------------------------------------------------------------------------------------
 
-/// Chunk with similarity score (for search results).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScoredChunk {
-    pub chunk: Chunk,
-    pub score: f32,
-    pub rank: usize,
-}
-
-/// Wikilink between chunks.
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
-pub struct ChunkLink {
-    pub id: String,
-    pub source_chunk_id: String,
-    pub target_path: String,
-    pub target_heading: Option<String>,
-    pub link_text: Option<String>,
-    pub resolved_chunk_id: Option<String>,
-    pub created_at: DateTime<Utc>,
-}
-
-/// Task status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
+#[sqlx(rename_all = "snake_case")]
 pub enum TaskStatus {
     Open,
     InProgress,
@@ -157,205 +140,199 @@ pub enum TaskStatus {
     Blocked,
 }
 
-impl TaskStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            TaskStatus::Open => "open",
-            TaskStatus::InProgress => "in_progress",
-            TaskStatus::Review => "review",
-            TaskStatus::Done => "done",
-            TaskStatus::Blocked => "blocked",
-        }
-    }
-
-    pub fn from_str(s: &str) -> Option<Self> {
-        match s {
-            "open" => Some(TaskStatus::Open),
-            "in_progress" => Some(TaskStatus::InProgress),
-            "review" => Some(TaskStatus::Review),
-            "done" => Some(TaskStatus::Done),
-            "blocked" => Some(TaskStatus::Blocked),
-            _ => None,
-        }
-    }
-}
-
-/// Task priority (1=highest, 4=lowest).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskPriority(pub i32);
-
-impl TaskPriority {
-    pub const HIGH: TaskPriority = TaskPriority(1);
-    pub const MEDIUM: TaskPriority = TaskPriority(2);
-    pub const LOW: TaskPriority = TaskPriority(3);
-    pub const NONE: TaskPriority = TaskPriority(4);
-
-    pub fn new(p: i32) -> Option<Self> {
-        if (1..=4).contains(&p) { Some(TaskPriority(p)) } else { None }
-    }
-}
-
-/// Task assignee type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
+#[sqlx(rename_all = "lowercase")]
 pub enum AssigneeType {
     Human,
     Agent,
 }
 
-impl AssigneeType {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            AssigneeType::Human => "human",
-            AssigneeType::Agent => "agent",
-        }
-    }
-
-    pub fn from_str(s: &str) -> Option<Self> {
-        match s {
-            "human" => Some(AssigneeType::Human),
-            "agent" => Some(AssigneeType::Agent),
-            _ => None,
-        }
-    }
-}
-
-/// Task model.
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[derive(Debug, Clone, Serialize, FromRow)]
 pub struct Task {
     pub id: String,
     pub project_id: String,
     pub title: String,
     pub description: Option<String>,
-    pub status: String, // TaskStatus as string
+    pub status: TaskStatus,
+    /// 1 = highest … 4 = lowest.
     pub priority: i32,
-    pub assignee_type: Option<String>, // AssigneeType as string
+    pub assignee_type: Option<AssigneeType>,
     pub assignee_id: Option<String>,
     pub due_date: Option<DateTime<Utc>>,
-    pub tags: Option<String>, // JSON array
-    pub metadata: Option<String>, // JSON
+    pub tags: Option<Json<Vec<String>>>,
+    pub metadata: Option<Json<serde_json::Value>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
 }
 
-/// Request to create a task.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct CreateTaskRequest {
     pub project_id: String,
     pub title: String,
+    #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
     pub status: Option<TaskStatus>,
-    pub priority: Option<TaskPriority>,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
     pub assignee_type: Option<AssigneeType>,
+    #[serde(default)]
     pub assignee_id: Option<String>,
+    #[serde(default)]
     pub due_date: Option<DateTime<Utc>>,
+    #[serde(default)]
     pub tags: Option<Vec<String>>,
+    #[serde(default)]
     pub metadata: Option<serde_json::Value>,
 }
 
-/// Request to update a task.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// PATCH body. Absent fields are kept; `null` clears a nullable field.
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdateTaskRequest {
+    #[serde(default)]
     pub title: Option<String>,
-    pub description: Option<String>,
+    #[serde(default)]
     pub status: Option<TaskStatus>,
-    pub priority: Option<TaskPriority>,
-    pub assignee_type: Option<AssigneeType>,
-    pub assignee_id: Option<String>,
-    pub due_date: Option<DateTime<Utc>>,
-    pub tags: Option<Vec<String>>,
-    pub metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub description: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub assignee_type: Option<Option<AssigneeType>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub assignee_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub due_date: Option<Option<DateTime<Utc>>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub tags: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub metadata: Option<Option<serde_json::Value>>,
 }
 
-/// Task filters for listing.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct TaskFilters {
+    /// `None` = all projects; `Some(empty)` matches nothing.
     pub project_ids: Option<Vec<String>>,
     pub assignee_type: Option<AssigneeType>,
     pub assignee_id: Option<String>,
     pub status: Option<TaskStatus>,
-    pub tags: Option<Vec<String>>,
+    /// All of these tags must be present.
+    pub tags: Vec<String>,
+    /// Polling cursor: tasks changed after `(since, since_id)`, oldest change first.
     pub since: Option<DateTime<Utc>>,
+    pub since_id: Option<String>,
+    pub limit: usize,
+    pub offset: usize,
 }
 
-/// Spec (Markdown file) model for API.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Spec {
-    pub project_id: String,
-    pub path: String,
-    pub content: String,
-    pub frontmatter: Option<serde_json::Value>,
-}
+// ---------------------------------------------------------------------------------------------
+// Specs & attachments
+// ---------------------------------------------------------------------------------------------
 
-/// Request to create/update a spec.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct CreateSpecRequest {
     pub project_id: String,
     pub path: String,
+    #[serde(default)]
     pub content: String,
+    #[serde(default)]
     pub frontmatter: Option<serde_json::Value>,
 }
 
-/// Request to update a spec.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// PUT body; `project_id` may also come from the query string.
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdateSpecRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
     pub content: Option<String>,
+    #[serde(default)]
     pub frontmatter: Option<serde_json::Value>,
 }
 
-/// Spec response with parsed frontmatter.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SpecResponse {
     pub project_id: String,
     pub path: String,
+    /// Markdown body without the frontmatter block.
     pub content: String,
     pub frontmatter: Option<serde_json::Value>,
-    pub size: usize,
+    pub size: u64,
     pub modified_at: DateTime<Utc>,
 }
 
-/// Attachment metadata.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AttachmentMeta {
     pub project_id: String,
+    /// Relative to the project's `attachments/` folder.
     pub path: String,
     pub size: u64,
     pub mime_type: Option<String>,
     pub modified_at: DateTime<Utc>,
 }
 
-/// Search request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// ---------------------------------------------------------------------------------------------
+// Search
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct SearchRequest {
     pub query: String,
+    #[serde(default)]
     pub project_ids: Option<Vec<String>>,
+    #[serde(default)]
     pub limit: Option<usize>,
 }
 
-/// Search result item.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SearchResult {
     pub chunk_id: String,
     pub project_id: String,
     pub source_path: String,
     pub heading_path: Option<String>,
-    pub chunk_text: String,
-    pub score: f32,
     pub chunk_idx: i32,
-    pub tags: Option<Vec<String>>,
+    pub chunk_text: String,
+    pub tags: Vec<String>,
+    /// Reciprocal Rank Fusion score.
+    pub score: f32,
+    /// Wikilinks and embeds in this chunk, resolved at query time.
+    pub links: Vec<Link>,
 }
 
-/// Search response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
+pub struct Link {
+    /// Target as written: `note`, `folder/note`, `image.png`.
+    pub target: String,
+    pub heading: Option<String>,
+    pub alias: Option<String>,
+    /// `![[…]]` embed rather than a `[[…]]` link.
+    pub embed: bool,
+    /// The note it resolves to (`None` for attachments and missing notes).
+    pub resolved: Option<LinkTarget>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LinkTarget {
+    pub source_path: String,
+    pub heading_path: Option<String>,
+    pub chunk_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct SearchResponse {
     pub results: Vec<SearchResult>,
     pub total: usize,
     pub query_time_ms: u64,
 }
 
-/// Server status response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// ---------------------------------------------------------------------------------------------
+// System
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
 pub struct StatusResponse {
     pub version: String,
     pub uptime_seconds: u64,
@@ -366,41 +343,33 @@ pub struct StatusResponse {
     pub db_size_bytes: i64,
 }
 
-/// Health check response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct HealthResponse {
     pub status: String,
     pub timestamp: DateTime<Utc>,
 }
 
-/// Frontmatter schema (validated on spec create/update).
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct Frontmatter {
-    #[serde(rename = "title")]
-    pub title: String,
-    #[serde(rename = "tags")]
-    pub tags: Vec<String>,
-    #[serde(rename = "date", skip_serializing_if = "Option::is_none")]
-    pub date: Option<String>,
-    #[serde(rename = "aliases", skip_serializing_if = "Option::is_none")]
-    pub aliases: Option<Vec<String>>,
-    #[serde(rename = "status", skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
-    #[serde(rename = "project", skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
-    #[serde(flatten)]
-    pub extra: std::collections::HashMap<String, serde_json::Value>,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl Frontmatter {
-    /// Validate required fields.
-    pub fn validate(&self) -> crate::Result<()> {
-        if self.title.trim().is_empty() {
-            return Err(crate::Error::Validation("Frontmatter 'title' is required".into()));
-        }
-        if self.tags.is_empty() {
-            return Err(crate::Error::Validation("Frontmatter 'tags' is required (at least one)".into()));
-        }
-        Ok(())
+    #[test]
+    fn scope_parsing_and_hierarchy() {
+        assert_eq!("write".parse::<Scope>(), Ok(Scope::Write));
+        assert!("tasks:write".parse::<Scope>().is_err());
+        assert!(Scope::Admin.satisfies(Scope::Write));
+        assert!(Scope::Write.satisfies(Scope::Read));
+        assert!(!Scope::Write.satisfies(Scope::Admin));
+        assert!(!Scope::Read.satisfies(Scope::Write));
+    }
+
+    #[test]
+    fn patch_distinguishes_absent_from_null() {
+        let req: UpdateTaskRequest = serde_json::from_str(r#"{"assignee_id": null, "title": "x"}"#).unwrap();
+        assert_eq!(req.assignee_id, Some(None));
+        assert_eq!(req.description, None);
+        assert_eq!(req.title.as_deref(), Some("x"));
+        let req: UpdateTaskRequest = serde_json::from_str(r#"{"assignee_id": "pi"}"#).unwrap();
+        assert_eq!(req.assignee_id, Some(Some("pi".to_string())));
     }
 }
