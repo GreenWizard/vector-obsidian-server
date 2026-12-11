@@ -17,6 +17,7 @@ uuid = { workspace = true }
 thiserror = { workspace = true }
 ulid = { workspace = true }
 anyhow = { workspace = true }
+sha2 = "0.10"
 async-trait = { workspace = true }
 notify = { workspace = true }
 pulldown-cmark = { workspace = true }
