@@ -1,4 +1,4 @@
-# kb-server
+# vector-obsidian-server
 
 Obsidian-compatible Markdown knowledge base with vector search, task tracking, and Pi Agent integration.
 
@@ -9,7 +9,7 @@ Obsidian-compatible Markdown knowledge base with vector search, task tracking, a
 - **Embeddings**: Local ONNX Runtime, INT8 quantized `paraphrase-multilingual-MiniLM-L6-v2` (384 dim, RU/EN)
 - **Auth**: Argon2id-hashed Bearer tokens, global with optional project restrictions
 - **API**: REST (Axum) — specs, attachments, search, tasks, projects
-- **CLI**: Admin subcommands in same binary (`kb-server admin ...`)
+- **CLI**: Admin subcommands in same binary (`vector-obsidian-server admin ...`)
 - **Deploy**: Single binary on Hetzner via systemd, backed by server snapshots
 
 ## Quick Start
@@ -19,16 +19,16 @@ Obsidian-compatible Markdown knowledge base with vector search, task tracking, a
 cargo build --release
 
 # Run migrations
-./kb-server migrate
+./vector-obsidian-server migrate
 
 # Create project
-./kb-server admin project create --name "my-proj" --path "/home/user/vault/my-proj"
+./vector-obsidian-server admin project create --name "my-proj" --path "/home/user/vault/my-proj"
 
 # Create agent token
-./kb-server admin token create --name "pi-agent" --scopes write --ttl 90d
+./vector-obsidian-server admin token create --name "pi-agent" --scopes write --ttl 90d
 
 # Run server
-./kb-server
+./vector-obsidian-server
 ```
 
 ## Specification
@@ -38,7 +38,7 @@ See [SPEC.md](SPEC.md) for complete architecture, API, schema, and deployment de
 ## Project Structure
 
 ```
-kb-server/
+vector-obsidian-server/
 ├── SPEC.md              # Complete specification
 ├── Cargo.toml           # Workspace root
 ├── crates/
@@ -46,7 +46,7 @@ kb-server/
 │   ├── kb-ingest/       # Watcher, chunker, embedder
 │   ├── kb-api/          # Axum routes, middleware
 │   ├── kb-cli/          # Clap admin commands
-│   └── kb-server/       # Binary entrypoint
+│   └── vector-obsidian-server/       # Binary entrypoint
 ├── config.toml.example  # Configuration template
 ├── migrations/          # sqlx migrations
 └── models/              # ONNX model files (not in repo)

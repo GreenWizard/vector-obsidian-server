@@ -1,6 +1,6 @@
-# kb-server — Specification
+# vector-obsidian-server — Specification
 
-**Project:** `kb-server` — Obsidian + sqlite-vec Knowledge Base for Pi Agent  
+**Project:** `vector-obsidian-server` — Obsidian + sqlite-vec Knowledge Base for Pi Agent  
 **Target:** Hobby server (Hetzner, SSH), local-first, single binary  
 **Stack:** Rust 2024, Axum, SQLite + sqlite-vec + FTS5, ONNX Runtime (INT8), sqlx, clap, tracing
 
@@ -52,10 +52,10 @@
 - Agent polling: `GET /tasks?assignee_type=agent&assignee_id=X&since=timestamp`
 
 ### 2.4 Auth & Tokens
-- **Tokens created ONLY via CLI** (`kb-server admin token create ...`)
+- **Tokens created ONLY via CLI** (`vector-obsidian-server admin token create ...`)
 - Global tokens with optional `project_ids` restriction (JSON array; NULL = all projects)
 - Scopes: `read`, `write`, `admin` (search/tasks/files included in write)
-- Argon2id hashed storage; token prefix visible (`kb_abc123`)
+- Argon2id hashed storage; token prefix visible (`vos_abc123`)
 - TTL per token (default 90d), manual rotation via CLI
 - No API versioning — breaking changes = new binary deploy
 - **Projects created via API** (`POST /projects`)
@@ -87,7 +87,7 @@
 | **Deployment** | Single binary + systemd unit on Hetzner |
 | **Backups** | Hetzner server snapshots (image-based) |
 | **Observability** | `tracing` + `tracing-subscriber` (JSON stdout, `request_id`, `latency_ms`, `project_id`) |
-| **Admin CLI** | Subcommands in same binary (`kb-server admin ...`) |
+| **Admin CLI** | Subcommands in same binary (`vector-obsidian-server admin ...`) |
 | **Scaling** | Single DB v1; monitor at 500K chunks; shard by project later if needed |
 
 ---
@@ -109,7 +109,7 @@ CREATE TABLE projects (
 CREATE TABLE api_tokens (
     id              TEXT PRIMARY KEY,       -- ULID
     token_hash      TEXT NOT NULL,          -- Argon2id(token)
-    token_prefix    TEXT NOT NULL,          -- "kb_abc123"
+    token_prefix    TEXT NOT NULL,          -- "vos_abc123"
     name            TEXT,                   -- "pi-agent", "ci-cd", "human-cli"
     scopes          TEXT NOT NULL,          -- JSON: ["read","write","admin","search","tasks:read","tasks:write"]
     project_ids     TEXT,                   -- JSON array of project_ids; NULL = all projects (global)
@@ -228,18 +228,18 @@ CREATE INDEX idx_tasks_updated ON tasks(updated_at);
 ## 6. Admin CLI
 
 ```bash
-kb-server                          # Run HTTP server
-kb-server admin                    # Admin subcommands
-kb-server admin project create --name "my-proj" --path "/vault/my-proj"
-kb-server admin project list
-kb-server admin token create --name "pi-agent" --scopes read,write,search,tasks:read,tasks:write --ttl 90d [--project-ids proj1,proj2]
-kb-server admin token revoke --id <token_id>
-kb-server admin token list
-kb-server admin db vacuum
-kb-server admin db stats
-kb-server migrate                  # Run sqlx migrations (up/down)
-kb-server --version
-kb-server --help
+vector-obsidian-server                          # Run HTTP server
+vector-obsidian-server admin                    # Admin subcommands
+vector-obsidian-server admin project create --name "my-proj" --path "/vault/my-proj"
+vector-obsidian-server admin project list
+vector-obsidian-server admin token create --name "pi-agent" --scopes read,write,search,tasks:read,tasks:write --ttl 90d [--project-ids proj1,proj2]
+vector-obsidian-server admin token revoke --id <token_id>
+vector-obsidian-server admin token list
+vector-obsidian-server admin db vacuum
+vector-obsidian-server admin db stats
+vector-obsidian-server migrate                  # Run sqlx migrations (up/down)
+vector-obsidian-server --version
+vector-obsidian-server --help
 ```
 
 ---
@@ -253,14 +253,14 @@ host = "0.0.0.0"
 port = 8080
 
 [database]
-path = "/var/lib/kb-server/kb.db"
+path = "/var/lib/vector-obsidian-server/kb.db"
 
 [vault]
 root = "/home/user/vault"           # contains project folders
 
 [embeddings]
-model_path = "/opt/kb-server/models/paraphrase-multilingual-MiniLM-L6-v2-int8.onnx"
-tokenizer_path = "/opt/kb-server/models/tokenizer.json"
+model_path = "/opt/vector-obsidian-server/models/paraphrase-multilingual-MiniLM-L6-v2-int8.onnx"
+tokenizer_path = "/opt/vector-obsidian-server/models/tokenizer.json"
 dimension = 384
 num_threads = 1
 
@@ -287,11 +287,11 @@ Environment variables override (e.g., `KB_SERVER__DATABASE__PATH=/custom/path.db
 ## 8. Deployment (Hetzner)
 
 ```
-kb-server binary          → /usr/local/bin/kb-server
-config.toml               → /etc/kb-server/config.toml
-model files               → /opt/kb-server/models/
-systemd unit              → /etc/systemd/system/kb-server.service
-data directory            → /var/lib/kb-server/ (kb.db, WAL)
+vector-obsidian-server binary          → /usr/local/bin/vector-obsidian-server
+config.toml               → /etc/vector-obsidian-server/config.toml
+model files               → /opt/vector-obsidian-server/models/
+systemd unit              → /etc/systemd/system/vector-obsidian-server.service
+data directory            → /var/lib/vector-obsidian-server/ (kb.db, WAL)
 logs                      → systemd journald (JSON)
 backups                   → Hetzner server snapshots (daily)
 
@@ -319,13 +319,13 @@ backups                   → Hetzner server snapshots (daily)
 **systemd unit:**
 ```ini
 [Unit]
-Description=kb-server Knowledge Base
+Description=vector-obsidian-server Knowledge Base
 After=network.target
 
 [Service]
 Type=simple
-User=kb-server
-ExecStart=/usr/local/bin/kb-server
+User=vector-obsidian-server
+ExecStart=/usr/local/bin/vector-obsidian-server
 Restart=on-failure
 Environment=RUST_LOG=info
 AmbientCapabilities=CAP_DAC_OVERRIDE
@@ -339,16 +339,16 @@ WantedBy=multi-user.target
 ## 9. Pi Agent Integration (MCP Wrapper)
 
 Python wrapper exposing:
-- `kb_search(query, project_ids=None, limit=10)` → hybrid search results
-- `kb_ingest(project_id, paths=None)` → trigger ingest
-- `kb_task_create(project_id, title, description, assignee_type="agent", assignee_id="pi_001")`
-- `kb_task_poll(assignee_id, since)` → new/updated tasks for agent
-- `kb_spec_create(project_id, path, content, frontmatter)` → create .md
-- `kb_spec_update(project_id, path, content, frontmatter)` → update .md
-- `kb_spec_delete(project_id, path)` → delete .md
-- `kb_attachment_upload(project_id, path, file_bytes)` → upload binary
-- `kb_attachment_download(project_id, path)` → download binary
-- `kb_attachment_delete(project_id, path)` → delete binary
+- `vos_search(query, project_ids=None, limit=10)` → hybrid search results
+- `vos_ingest(project_id, paths=None)` → trigger ingest
+- `vos_task_create(project_id, title, description, assignee_type="agent", assignee_id="pi_001")`
+- `vos_task_poll(assignee_id, since)` → new/updated tasks for agent
+- `vos_spec_create(project_id, path, content, frontmatter)` → create .md
+- `vos_spec_update(project_id, path, content, frontmatter)` → update .md
+- `vos_spec_delete(project_id, path)` → delete .md
+- `vos_attachment_upload(project_id, path, file_bytes)` → upload binary
+- `vos_attachment_download(project_id, path)` → download binary
+- `vos_attachment_delete(project_id, path)` → delete binary
 
 Agent token: created via CLI with scopes `write` (includes search, tasks, files) and no `project_ids` restriction (global access).
 
@@ -371,7 +371,7 @@ q11: Option A — Single DB v1 (monitor at 500K chunks; shard by project later i
 q12: Hetzner Server Backups (snapshot/image-based; no application-level backup tooling)
 q13: Option C — No Versioning (breaking changes = new binary deploy)
 q14: Option A — Structured Logs Only (tracing, JSON stdout, request_id, latency_ms, project_id)
-q15: Option A — Subcommands in Same Binary (kb-server admin project create, token revoke, db vacuum, migrate)
+q15: Option A — Subcommands in Same Binary (vector-obsidian-server admin project create, token revoke, db vacuum, migrate)
 ```
 
 ---
