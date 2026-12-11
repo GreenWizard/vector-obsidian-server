@@ -179,6 +179,9 @@ claude mcp add --scope user vos -e VOS_URL=http://my-server:8080 -e VOS_TOKEN=vo
 ```
 
 Attachments move through files on the MCP client's machine (`local_file`, `save_to`) or base64.
+Usage rules for agents (projects, strict frontmatter, search-before-write, the task polling loop,
+confirming deletes) are sent by the server itself as MCP `instructions` when a client connects, so
+agents get them without reading this repository.
 
 ## Development
 

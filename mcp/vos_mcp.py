@@ -25,7 +25,48 @@ from mcp.server.mcpserver.exceptions import ToolError
 URL = os.environ.get("VOS_URL", "http://127.0.0.1:8080").rstrip("/")
 TOKEN = os.environ.get("VOS_TOKEN", "")
 
-mcp = MCPServer("vector-obsidian-server")
+INSTRUCTIONS = """\
+vector-obsidian-server: a shared knowledge base of Obsidian-style Markdown notes ("specs") plus a task
+tracker, split into projects. Notes are in English and Russian; search works across both languages.
+
+Projects
+- Every note, task and attachment belongs to a project. project_id accepts the project id or its name.
+- These tools cannot create or list projects (that needs the server's admin CLI). Get project names from
+  the user, or reuse the project_id values in vos_search results. HTTP 404 for a project = it does not
+  exist: ask the user instead of guessing names.
+
+Reading
+- Start with vos_search (natural language, any language). Results are chunks with source_path,
+  heading_path, chunk_text, tags and links; each link has `resolved` (the note/section it points to,
+  null if missing). Use vos_spec_get to read a whole note before relying on it or changing it.
+
+Writing notes
+- Search first and update an existing note rather than creating a near-duplicate.
+- path: relative to the project folder, ends in .md, e.g. "architecture/database.md". Not under
+  attachments/ or a hidden folder such as .obsidian/ (the server rejects those).
+- content: the Markdown body only. frontmatter is a separate object and is strict: title (string) and
+  tags (list) are required; date, aliases, status, project are optional; any other key is rejected.
+  `template: <name>` on create starts the note from templates/<name>.md.
+- vos_spec_update replaces the whole body (it does not append): read the note, edit, send it all back.
+  Omitting frontmatter keeps the existing one.
+- Link notes with [[note]], [[note#Heading]] or [[note|label]]; embed attachments with ![[file.png]];
+  inline #tags are indexed. Everything written through these tools is searchable immediately;
+  vos_ingest is only needed after files were changed directly on the server.
+
+Tasks
+- Set assignee_type ("agent" or "human") and assignee_id explicitly; priority 1 is highest, 4 lowest.
+- Agent loop: vos_task_poll(assignee_id) → set status "in_progress" → do the work → "done" (or
+  "blocked" with a description). Remember the updated_at and id of the last task you received and pass
+  them as since / since_id next time to get only newer changes.
+
+Attachments
+- path is relative to the project's attachments/ folder. local_file / save_to are paths on the machine
+  running this MCP server. Replacing an existing file needs overwrite=true.
+
+Deleting notes or attachments is permanent (no trash): confirm with the user first.
+"""
+
+mcp = MCPServer("vector-obsidian-server", instructions=INSTRUCTIONS)
 logging.getLogger("httpx").setLevel(logging.WARNING)  # no per-request log lines
 http = httpx.Client(base_url=URL, headers={"Authorization": f"Bearer {TOKEN}"}, timeout=60)
 
