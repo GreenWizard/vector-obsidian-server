@@ -12,9 +12,11 @@ Run: uv run --script mcp/vos_mcp.py   (stdio transport)
 """
 
 import base64
+import datetime
 import logging
 import os
 import pathlib
+import re
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -54,10 +56,23 @@ Writing notes
   vos_ingest is only needed after files were changed directly on the server.
 
 Tasks
-- Set assignee_type ("agent" or "human") and assignee_id explicitly; priority 1 is highest, 4 lowest.
-- Agent loop: vos_task_poll(assignee_id) → set status "in_progress" → do the work → "done" (or
-  "blocked" with a description). Remember the updated_at and id of the last task you received and pass
-  them as since / since_id next time to get only newer changes.
+- Every task has a page: a note at tasks/<slug>.md in its project that holds the task's context in four
+  sections: Analysis (what is known: the request, findings, causes), Plan (steps, decisions, open
+  questions), Resolution (what was done and the outcome; "_Open._" until then) and Revisions (a dated
+  log, newest last, of every change to the plan, the resolution or the status, with the reason).
+- vos_task_create makes the task and its page together and records the page path in the task's
+  metadata.page; put the detail in analysis/plan, keep description to one or two lines.
+  vos_task_get returns a task with its page.
+- Keep the page current: read it before working on the task; edit it with vos_spec_get /
+  vos_spec_update as analysis and plan change; write Resolution when finishing. vos_task_update adds a
+  Revisions line by itself when the status changes (pass revision_note to say why) and keeps the page's
+  frontmatter status in step; add Revisions lines yourself for other edits to the page.
+- When moving tasks in from elsewhere (Notion, issues, chat), bring the whole context into the page:
+  the original request verbatim, investigations, plans and outcomes, plus a link to the source.
+- Leave the assignee empty: for now the owner is the only one working on tasks.
+- Statuses: open, in_progress, review, done, blocked; priority 1 is highest, 4 lowest.
+  vos_task_list filters by project, status and tags. To follow changes, pass the updated_at and id of
+  the last task you received as since / since_id.
 
 Attachments
 - path is relative to the project's attachments/ folder. local_file / save_to are paths on the machine
@@ -163,30 +178,119 @@ def vos_spec_delete(project_id: str, path: str) -> str:
     return f"deleted {path}"
 
 
-@mcp.tool()
-def vos_task_create(project_id: str, title: str, description: str | None = None, assignee_type: Literal["agent", "human"] | None = "agent",
-                    assignee_id: str | None = "pi_001", priority: int = 3, tags: list[str] | None = None) -> dict:
-    """Create a task (priority 1 = highest … 4)."""
-    return call("POST", "/tasks", json={"project_id": project_id, "title": title, "description": description, "assignee_type": assignee_type,
-                                        "assignee_id": assignee_id, "priority": priority, "tags": tags})
+TASK_PAGE_SECTIONS = ("Analysis", "Plan", "Resolution", "Revisions")
+
+
+def slugify(title: str) -> str:
+    """File name for a task page: lowercase words of any script joined by '-', at most 60 chars."""
+    words = re.findall(r"\w+", title.lower())
+    return "-".join(words)[:60].strip("-_") or "task"
+
+
+def add_revision(body: str, line: str) -> str:
+    """Append a line at the end of the page's ## Revisions section (adding the section if missing)."""
+    match = re.search(r"^## Revisions[ \t]*$", body, re.MULTILINE)
+    if not match:
+        return f"{body.rstrip()}\n\n## Revisions\n\n{line}\n"
+    following = re.search(r"^## ", body[match.end():], re.MULTILINE)
+    cut = match.end() + following.start() if following else len(body)
+    section = body[:cut].rstrip()
+    return f"{section}\n{line}\n" + (f"\n{body[cut:]}" if following else "")
+
+
+def free_page_path(project_id: str, slug: str) -> str:
+    """tasks/<slug>.md, or tasks/<slug>-2.md, -3.md … if taken."""
+    for n in range(1, 100):
+        path = f"tasks/{slug}.md" if n == 1 else f"tasks/{slug}-{n}.md"
+        if not http.get(f"/specs/{vault_path(path)}", params={"project_id": project_id}).is_success:
+            return path
+    raise ToolError(f"too many task pages named tasks/{slug}*.md")
+
+
+def today() -> str:
+    return datetime.date.today().isoformat()
 
 
 @mcp.tool()
-def vos_task_poll(assignee_id: str, since: str | None = None, since_id: str | None = None, status: TaskStatus | None = None) -> dict:
-    """Tasks of an assignee changed after a cursor, oldest change first.
+def vos_task_create(project_id: str, title: str, description: str | None = None, analysis: str | None = None,
+                    plan: str | None = None, priority: int = 3, tags: list[str] | None = None) -> dict:
+    """Create a task and its page tasks/<slug>.md (sections Analysis, Plan, Resolution, Revisions).
 
-    Pass the updated_at and id of the last task you received as since / since_id to get only newer changes.
+    description: one or two lines. analysis / plan: Markdown for those sections of the page (the
+    detail goes here). priority 1 = highest … 4. Returns the task and the page path.
     """
-    params = {k: v for k, v in {"assignee_id": assignee_id, "since": since, "since_id": since_id, "status": status}.items() if v}
-    return {"tasks": call("GET", "/tasks", params=params)}
+    page = free_page_path(project_id, slugify(title))
+    task = call("POST", "/tasks", json={"project_id": project_id, "title": title, "description": description,
+                                        "priority": priority, "tags": tags, "metadata": {"page": page}})
+    sections = {
+        "Analysis": analysis or "_Not analysed yet._",
+        "Plan": plan or "_No plan yet._",
+        "Resolution": "_Open._",
+        "Revisions": f"- {today()}: created.",
+    }
+    body = f"Task `{task['id']}`\n\n" + "\n\n".join(f"## {k}\n\n{v.strip()}" for k, v in sections.items()) + "\n"
+    frontmatter = {"title": title, "tags": ["task", *(tags or [])], "date": today(), "status": task["status"]}
+    try:
+        call("POST", "/specs", json={"project_id": project_id, "path": page, "content": body, "frontmatter": frontmatter})
+    except ToolError as e:
+        call("DELETE", f"/tasks/{quote(task['id'])}")  # no task without its page
+        raise ToolError(f"task not created, its page failed: {e}") from e
+    return {"task": task, "page": page}
+
+
+@mcp.tool()
+def vos_task_get(task_id: str) -> dict:
+    """A task with its page (frontmatter and Markdown body; null if the task has no page)."""
+    task = call("GET", f"/tasks/{quote(task_id)}")
+    page = (task.get("metadata") or {}).get("page")
+    if not page:
+        return {"task": task, "page": None, "page_content": None}
+    try:
+        content = call("GET", f"/specs/{vault_path(page)}", params={"project_id": task["project_id"]})
+    except ToolError as e:
+        content = {"error": f"page unreadable: {e}"}
+    return {"task": task, "page": page, "page_content": content}
+
+
+@mcp.tool()
+def vos_task_list(project_id: str | None = None, status: TaskStatus | None = None, tags: list[str] | None = None,
+                  since: str | None = None, since_id: str | None = None, limit: int = 50) -> dict:
+    """List tasks, optionally of one project, with a status, or having all the given tags.
+
+    With since / since_id (the updated_at and id of the last task you received) only tasks changed
+    after it are returned, oldest change first.
+    """
+    params: dict[str, Any] = {"project_ids": project_id, "status": status, "tags": ",".join(tags or []),
+                              "since": since, "since_id": since_id, "limit": limit}
+    return {"tasks": call("GET", "/tasks", params={k: v for k, v in params.items() if v})}
 
 
 @mcp.tool()
 def vos_task_update(task_id: str, status: TaskStatus | None = None, title: str | None = None, description: str | None = None,
-                    priority: int | None = None) -> dict:
-    """Update a task, e.g. status="done" when finished (sets completed_at)."""
+                    priority: int | None = None, revision_note: str | None = None) -> dict:
+    """Update a task, e.g. status="done" when finished (sets completed_at).
+
+    A status change (or a revision_note) is logged in the Revisions section of the task's page, and the
+    page's frontmatter status follows the task. Write the Resolution section yourself before "done".
+    """
+    before = call("GET", f"/tasks/{quote(task_id)}")
     body = {k: v for k, v in {"status": status, "title": title, "description": description, "priority": priority}.items() if v is not None}
-    return call("PATCH", f"/tasks/{quote(task_id)}", json=body)
+    task = call("PATCH", f"/tasks/{quote(task_id)}", json=body) if body else before
+    page = (task.get("metadata") or {}).get("page")
+    changed = task["status"] != before["status"]
+    if page and (changed or revision_note):
+        parts = [f"status {before['status']} → {task['status']}"] if changed else []
+        parts += [revision_note.strip()] if revision_note else []
+        line = f"- {today()}: " + ". ".join(parts)
+        spec_path = f"/specs/{vault_path(page)}"
+        try:
+            current = call("GET", spec_path, params={"project_id": task["project_id"]})
+            frontmatter = {**(current.get("frontmatter") or {}), "status": task["status"]}
+            call("PUT", spec_path, json={"project_id": task["project_id"], "content": add_revision(current["content"], line),
+                                         "frontmatter": frontmatter})
+        except ToolError as e:
+            raise ToolError(f"task updated, but its page {page} was not: {e}. Add the Revisions line by hand.") from e
+    return task
 
 
 @mcp.tool()

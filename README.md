@@ -169,9 +169,15 @@ Back up with Hetzner snapshots.
 ## MCP server (agents)
 
 `mcp/vos_mcp.py` (SPEC §9) exposes the API as MCP tools: `vos_search`, `vos_ingest`, `vos_spec_get`,
-`vos_spec_create`, `vos_spec_update`, `vos_spec_delete`, `vos_task_create`, `vos_task_poll`,
-`vos_task_update`, `vos_attachment_upload`, `vos_attachment_download`, `vos_attachment_delete`,
-`vos_project_list`, `vos_project_create` (deleting a project stays admin-only: it deletes its tasks).
+`vos_spec_create`, `vos_spec_update`, `vos_spec_delete`, `vos_task_create`, `vos_task_get`,
+`vos_task_list`, `vos_task_update`, `vos_attachment_upload`, `vos_attachment_download`,
+`vos_attachment_delete`, `vos_project_list`, `vos_project_create` (deleting a project stays
+admin-only: it deletes its tasks).
+
+Every task created through it gets a page `tasks/<slug>.md` in its project with the sections
+**Analysis**, **Plan**, **Resolution** and **Revisions** (the task's `metadata.page` points to it).
+`vos_task_update` appends a dated Revisions line on each status change (or with `revision_note`) and
+keeps the page's frontmatter `status` in step. Tasks are created without an assignee.
 It is a single-file `uv` script (dependencies resolved on first run). Register it with Claude Code:
 
 ```bash
@@ -180,7 +186,7 @@ claude mcp add --scope user vos -e VOS_URL=http://my-server:8080 -e VOS_TOKEN=vo
 ```
 
 Attachments move through files on the MCP client's machine (`local_file`, `save_to`) or base64.
-Usage rules for agents (projects, strict frontmatter, search-before-write, the task polling loop,
+Usage rules for agents (projects, strict frontmatter, search-before-write, task pages,
 confirming deletes) are sent by the server itself as MCP `instructions` when a client connects, so
 agents get them without reading this repository.
 

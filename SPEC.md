@@ -455,6 +455,15 @@ Where the implementation differs from or refines the text above:
   (re-index, backs the MCP wrapper's `vos_ingest`).
 - **Queries**: runtime-checked `sqlx::query` instead of `query!` macros. Compile-time checking would
   need a prepared offline cache built against a database with sqlite-vec loaded.
-- **Not built yet**: the Python MCP wrapper (§9).
+- **MCP wrapper (§9)**: `mcp/vos_mcp.py`, a single-file `uv` script; its usage rules travel as MCP
+  `instructions`. Differences from §9:
+  - Tasks have no default assignee (the owner is the only worker for now); `vos_task_poll` became
+    `vos_task_list` (filters: project, status, tags, `since`/`since_id`), and `vos_task_get` was added.
+  - Every task has a page `tasks/<slug>.md` in its project with the sections Analysis, Plan,
+    Resolution and Revisions; the task's `metadata.page` holds its path. `vos_task_create` writes
+    both (and deletes the task if the page fails); `vos_task_update` logs status changes and
+    `revision_note` in Revisions and mirrors the status into the page's frontmatter. This is a
+    convention of the wrapper; the REST API does not enforce it.
+  - Also: `vos_spec_get`, `vos_project_list`, `vos_project_create`.
 
 **Status:** v0.1 implemented
